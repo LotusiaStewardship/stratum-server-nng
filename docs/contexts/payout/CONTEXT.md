@@ -1,6 +1,6 @@
 # Payout Context
 
-**Last updated:** 2026-05-31  
+**Last updated:** 2026-12-03  
 **Related specs:** [Modular Architecture Refactor](../stratum-core/specs/modular-architecture-refactor-slices.md), [Block Maturation Check](./specs/maturation-check.md), [ADR 007: Payout Empty-Output Guard](../adrs/007-payout-empty-output-guard.md)  
 **Ubiquitous Language:** [UBIQUITOUS_LANGUAGE.md](../../UBIQUITOUS_LANGUAGE.md)
 
@@ -65,6 +65,19 @@ src/payout/
 - Payout share snapshots capture which shares were in the window at payout time for post-hoc audit.
 - **Empty-output guard:** `build_payout_tx` refuses to sign a transaction with zero miner outputs. See [ADR 007](../adrs/007-payout-empty-output-guard.md).
 - **Auto-rebuild:** If `process_pending_payouts` loads a pending batch with an empty `payouts` table, it automatically recalculates the PPLNS window via `rebuild_payout_plan_for_batch` and re-inserts payouts + snapshots before signing. This recovers from accidentally deleted payout records.
+- **Split marker (ADR 004, rule 1):** every payout transaction ENDS with the split marker output (value `-2` satoshis, script `76a9143cef0aa1e78a891f8aa34e08831605e085fbc67488ac`). A payout without the marker is rejected by activated nodes (`bad-txns-split-marker-missing`). The marker is excluded from every value and fee sum — miner outputs keep exactly their plan amounts.
+- **Chain anchor (ADR 004, rule 2):** every payout signature preimage ends with the chain anchor block hash (internal byte order). The anchor is configuration: `pool.signing.chain_anchor`, defaulting per network (mainnet: block 1,428,771; testnet/regtest: genesis). Signatures committing to the wrong anchor fail validation.
+- **Chain fork id:** payout signatures use `SIGHASH_ALL | BIP143` with the fork value resolved from the node's mediantime (`CHAIN_FORK_ID` = `0x4c4f54` at/after the replay-protection activation, 0 before).
+
+### External signer webhook contract
+
+`ExternalSigner` POSTs the payout plan as JSON to `pool.signing.webhook_url` and expects `{"txid": "…"}` back. The operator's signer must produce a transaction the activated network accepts. The request payload (full shape documented on `src/payout/signer/external.rs`) carries, besides the plan and coinbase UTXO data:
+
+- `chain_fork_id` — the fork value to commit signatures to (`SigHashType::with_fork_value`).
+- `chain_anchor_hex` — the anchor block hash in RPC display hex; its 32 internal-order bytes are appended to EVERY sighash preimage (ADR 004 rule 2; NONE/SINGLE refused, rule 3).
+- `split_marker` — the ADR 004 rule 1 spec: `{required: true, position: "last", value_sat: -2, script_hex, payload_hex}`. The marker is appended AFTER every payout and fee output, carries exactly `-2` satoshis, and is excluded from value and fee sums.
+
+The produced transaction must spend `coinbase_txid:coinbase_vout`, pay each `outputs` entry its exact `amount`, end with the marker, and carry signatures committed to the fork value and the anchor. A transaction missing the marker is rejected `bad-txns-split-marker-missing`.
 
 ### Known Limitations
 

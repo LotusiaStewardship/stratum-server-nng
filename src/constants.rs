@@ -73,3 +73,37 @@ pub fn default_replay_protection_activation_time(network: &str) -> i64 {
         _ => REPLAY_PROTECTION_ACTIVATION_MAINNET,
     }
 }
+
+/// Mainnet chain anchor (ADR 004, rule 2), RPC display hex: the block hash
+/// of the mainnet block at lotusd's `consensus.chainAnchorHeight`
+/// (1,428,771, lotusd `src/chainparams.cpp`). Every payout signature
+/// preimage ends with this block hash in internal byte order while the
+/// split-marker rules are active.
+pub const CHAIN_ANCHOR_HEX_MAINNET: &str =
+    "00000000004111e12901565a58cf742179df60679dba1c47696ba0cff0f6927c";
+
+/// Testnet chain anchor (ADR 004, rule 2), RPC display hex: height 1,428,771
+/// does not exist on testnet, so the anchor is testnet's genesis block
+/// (lotusd `src/chainparams.cpp`, `chainAnchorHeight = 0` + genesis assert).
+pub const CHAIN_ANCHOR_HEX_TESTNET: &str =
+    "00000000080a6c9633aae9d24b9acda10d7e6b028e7aa714069798d18ca7bad1";
+
+/// Regtest chain anchor (ADR 004, rule 2), RPC display hex: the regtest
+/// genesis block (lotusd `src/chainparams.cpp`, `chainAnchorHeight = 0` +
+/// genesis assert) — identical to `getblockhash 0` on any regtest node.
+pub const CHAIN_ANCHOR_HEX_REGTEST: &str =
+    "106050de32db2a668422cc34aa0f96d739d4189b8e5d6e763deeca527bba9c9f";
+
+/// Default chain anchor hex for the pool's configured network. Mirrors
+/// lotusd's chainparams: mainnet anchors at block 1,428,771, testnet and
+/// regtest anchor at their genesis blocks. A node on a chain forked from
+/// these constants (or running an unusual `-chainanchorheight` override)
+/// needs `pool.signing.chain_anchor` set to match — a payout signature
+/// committing to the wrong anchor is rejected by every activated node.
+pub fn default_chain_anchor_hex(network: &str) -> &'static str {
+    match network {
+        "testnet" => CHAIN_ANCHOR_HEX_TESTNET,
+        "regtest" => CHAIN_ANCHOR_HEX_REGTEST,
+        _ => CHAIN_ANCHOR_HEX_MAINNET,
+    }
+}

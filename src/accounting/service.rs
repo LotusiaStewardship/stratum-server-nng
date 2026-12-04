@@ -742,6 +742,10 @@ impl AccountingService {
     /// is resolved from the node's `getblockchaininfo.mediantime` immediately
     /// before signing; on resolution failure the batch is skipped (fail
     /// closed) and retried on the next event.
+    ///
+    /// `chain_anchor` is the ADR 004 rule 2 anchor block hash (internal byte
+    /// order) resolved once from configuration — every payout signature is
+    /// committed to it.
     #[allow(clippy::too_many_arguments)]
     pub async fn process_pending_payouts(
         &self,
@@ -753,6 +757,7 @@ impl AccountingService {
         min_payout_sat: i64,
         n_multiplier: f64,
         replay_protection_activation_time: i64,
+        chain_anchor: [u8; 32],
     ) -> Result<()> {
         use crate::constants::REPLAY_PROTECTION_SAFETY_MARGIN;
         use crate::payout::plan::PayoutOutput;
@@ -963,6 +968,7 @@ impl AccountingService {
                 coinbase_amount,
                 coinbase_script_pubkey_hex: coinbase_script,
                 chain_fork_id,
+                chain_anchor,
             };
 
             match signer.sign_and_submit(&signed_data).await {
@@ -2992,7 +2998,7 @@ mod tests {
                 captured: captured.clone(),
             };
 
-            svc.process_pending_payouts(&signer, &rpc, 100, None, 546, 2.0, 1_797_886_200)
+            svc.process_pending_payouts(&signer, &rpc, 100, None, 546, 2.0, 1_797_886_200, [0xAA; 32])
                 .await
                 .unwrap();
 
@@ -3005,6 +3011,11 @@ mod tests {
                 captured.chain_fork_id,
                 crate::constants::CHAIN_FORK_ID,
                 "SignedBatchData.chain_fork_id must carry the resolved chain fork id"
+            );
+            assert_eq!(
+                captured.chain_anchor,
+                [0xAA; 32],
+                "SignedBatchData.chain_anchor must carry the configured chain anchor (ADR 004 rule 2)"
             );
             assert_eq!(
                 captured.coinbase_txid,
@@ -3045,7 +3056,7 @@ mod tests {
                 captured: captured.clone(),
             };
 
-            svc.process_pending_payouts(&signer, &rpc, 100, None, 546, 2.0, 1_797_886_200)
+            svc.process_pending_payouts(&signer, &rpc, 100, None, 546, 2.0, 1_797_886_200, [0xAA; 32])
                 .await
                 .unwrap();
 
@@ -3083,7 +3094,7 @@ mod tests {
                 captured: captured.clone(),
             };
 
-            svc.process_pending_payouts(&signer, &rpc, 100, None, 546, 2.0, activation)
+            svc.process_pending_payouts(&signer, &rpc, 100, None, 546, 2.0, activation, [0xAA; 32])
                 .await
                 .unwrap();
 
@@ -3121,7 +3132,7 @@ mod tests {
                 captured: captured.clone(),
             };
 
-            svc.process_pending_payouts(&signer, &rpc, 100, None, 546, 2.0, activation)
+            svc.process_pending_payouts(&signer, &rpc, 100, None, 546, 2.0, activation, [0xAA; 32])
                 .await
                 .unwrap();
 

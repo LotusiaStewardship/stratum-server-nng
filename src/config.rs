@@ -204,6 +204,19 @@ pub struct SigningSettings {
     /// override is used.
     #[serde(default)]
     pub replay_protection_activation_time: Option<i64>,
+    /// Chain anchor (ADR 004, rule 2): the block hash appended to every
+    /// payout signature preimage while the split-marker rules are active, as
+    /// 64-char RPC display hex.
+    ///
+    /// Default: None — resolved from the pool's network via
+    /// [`crate::constants::default_chain_anchor_hex`] (mainnet anchors at
+    /// block 1,428,771; testnet and regtest anchor at their genesis blocks).
+    /// Set this ONLY when the pool's node anchors at a different block (e.g.
+    /// a custom `-chainanchorheight` or a private chain) — a payout
+    /// signature committing to the wrong anchor is rejected by every node
+    /// with the split-marker rules active.
+    #[serde(default)]
+    pub chain_anchor: Option<String>,
 }
 
 impl Default for SigningSettings {
@@ -214,6 +227,7 @@ impl Default for SigningSettings {
             webhook_url: None,
             tx_fee_per_kb: default_tx_fee_per_kb(),
             replay_protection_activation_time: None,
+            chain_anchor: None,
         }
     }
 }
@@ -486,6 +500,9 @@ impl Config {
         if let Ok(key) = std::env::var("POOL_SIGNING_PRIVATE_KEY") {
             cfg.pool.signing.private_key = Some(key);
         }
+        if let Ok(anchor) = std::env::var("POOL_SIGNING_CHAIN_ANCHOR") {
+            cfg.pool.signing.chain_anchor = Some(anchor);
+        }
 
         if let Ok(val) = std::env::var("DEBUG") {
             if val == "true" || val == "1" || val == "yes" {
@@ -711,6 +728,39 @@ mod tests {
     // -------------------------------------------------------------------------
     // Pool / MiningIdentity tests
     // -------------------------------------------------------------------------
+
+    #[test]
+    fn test_pool_signing_chain_anchor_deserializes() {
+        // Default: no chain anchor — the network default applies.
+        let toml_str = r#"
+            stratum_bind = "0.0.0.0:3334"
+            api_bind = "127.0.0.1:18080"
+            nng_rpc_url = "ipc:///tmp/lotusd.rpc"
+            sqlite_path = "./test.db"
+        "#;
+        let cfg: Config = toml::from_str(toml_str).unwrap();
+        assert!(
+            cfg.pool.signing.chain_anchor.is_none(),
+            "chain_anchor should default to None (network default applies)"
+        );
+
+        // Explicit override parses.
+        let toml_str = r#"
+            stratum_bind = "0.0.0.0:3334"
+            api_bind = "127.0.0.1:18080"
+            nng_rpc_url = "ipc:///tmp/lotusd.rpc"
+            sqlite_path = "./test.db"
+
+            [pool.signing]
+            chain_anchor = "106050de32db2a668422cc34aa0f96d739d4189b8e5d6e763deeca527bba9c9f"
+        "#;
+        let cfg: Config = toml::from_str(toml_str).unwrap();
+        assert_eq!(
+            cfg.pool.signing.chain_anchor.as_deref(),
+            Some("106050de32db2a668422cc34aa0f96d739d4189b8e5d6e763deeca527bba9c9f"),
+            "chain_anchor override must parse from [pool.signing]"
+        );
+    }
 
     #[test]
     fn test_pool_mining_identity_deserializes() {

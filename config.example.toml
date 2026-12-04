@@ -21,6 +21,7 @@
 #   POOL_PPLNS_MIN_PAYOUT_SAT → pool.pplns.min_payout_sat
 #   POOL_SIGNING_MODE         → pool.signing.mode
 #   POOL_SIGNING_PRIVATE_KEY  → pool.signing.private_key
+#   POOL_SIGNING_CHAIN_ANCHOR → pool.signing.chain_anchor
 #   DEBUG                     → debug ("true"/"1"/"yes")
 
 # === Server ===
@@ -175,6 +176,18 @@ rpc_pass = "lotus"
 # or payouts are either rejected (signed fork 0 too late) or skipped by the
 # pool's stale-node guard (signed fork id too early).
 # replay_protection_activation_time = 1797886200
+
+# Chain anchor (ADR 004, rule 2): the block hash appended to every payout
+# signature preimage while the split-marker rules are active, as 64-char
+# RPC display hex. Every payout transaction also ENDS with the split marker
+# output (-2 satoshis, ADR 004 rule 1) — the pool appends it automatically;
+# only the anchor is configurable here.
+# Default: derived from the network (mainnet: block 1,428,771,
+# 00000000004111e12901565a58cf742179df60679dba1c47696ba0cff0f6927c;
+# testnet and regtest: the network's genesis block). Set this ONLY when the
+# pool's node anchors at a different block — a payout signature committing
+# to the wrong anchor is rejected by every node with the rules active.
+# chain_anchor = "106050de32db2a668422cc34aa0f96d739d4189b8e5d6e763deeca527bba9c9f"
 
 # === Debug ===
 

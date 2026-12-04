@@ -367,6 +367,22 @@ async fn main() -> Result<()> {
             "replay-protection activation time resolved"
         );
 
+        // Chain anchor (ADR 004, rule 2): config override wins; otherwise
+        // the default for the pool's network (mainnet anchors at block
+        // 1,428,771; testnet and regtest at their genesis blocks — mirrors
+        // lotusd chainparams). Every payout signature commits to it.
+        let chain_anchor = stratum_server_nng::payout::signer::resolve_chain_anchor(
+            &config.network,
+            config.pool.signing.chain_anchor.as_deref(),
+        )
+        .map_err(|e| {
+            anyhow::anyhow!("invalid pool.signing.chain_anchor: {}", e)
+        })?;
+        main_info!(
+            chain_anchor_hex = %hex::encode(chain_anchor),
+            "chain anchor resolved (ADR 004 rule 2)"
+        );
+
         let signer: Arc<dyn Signer> = match config.pool.signing.mode.as_str() {
             "internal" => {
                 let key = config.pool.signing.private_key.as_deref().ok_or_else(|| {
@@ -400,6 +416,7 @@ async fn main() -> Result<()> {
             config.pool.pplns.min_payout_sat,
             config.pool.pplns.n_multiplier,
             replay_protection_activation_time,
+            chain_anchor,
         );
         let mut payout_shutdown_signal = shutdown.signal();
         let payout_handle = tokio::spawn(async move {

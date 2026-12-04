@@ -1,34 +1,48 @@
-//! DEV-343 regtest acceptance: the pool's `InternalSigner` must sign payout
-//! transactions that commit to `CHAIN_FORK_ID` once replay protection is
-//! active, and a fork-0 signature must be rejected by the node.
+//! DEV-343 + DEV-462 regtest acceptance: the pool's `InternalSigner` must
+//! sign payout transactions that a node with the ADR 004 rules active
+//! accepts, and must refuse to emit transactions those rules reject.
 //!
 //! Drives the production `InternalSigner` + `JsonRpcClient` against a real
 //! regtest lotusd run with `-replayprotectionactivationtime=0` (replay
-//! protection active from genesis):
+//! protection active from genesis) and `-splitmarkeractivationtime=0` (split
+//! marker + chain anchor rules active from genesis):
 //!
 //! 1. Mine 101 blocks to a P2PKH address derived from a known secret key.
 //! 2. Resolve `chain_fork_id` through the pool's
-//!    `JsonRpcClient::get_chain_fork_id` (must return `CHAIN_FORK_ID`).
-//! 3. Build a `SignedBatchData` spending block 1's mature coinbase and sign
-//!    it via `InternalSigner::sign_and_submit` at `CHAIN_FORK_ID` — the tx
-//!    must be accepted into the mempool.
-//! 4. Repeat with block 2's coinbase at fork value 0 — `sendrawtransaction`
-//!    must reject it with a signature error.
+//!    `JsonRpcClient::get_chain_fork_id` (must return `CHAIN_FORK_ID`) and
+//!    the chain anchor (ADR 004 rule 2): the node's `getblockhash 0` must
+//!    equal the pool's regtest network default (`default_chain_anchor_hex`).
+//! 3. A payout WITHOUT the split marker (still fork-id + anchor signed) must
+//!    be rejected `bad-txns-split-marker-missing`.
+//! 4. Build a `SignedBatchData` spending block 1's mature coinbase and sign
+//!    it via `InternalSigner::sign_and_submit`: the tx must be accepted into
+//!    the mempool, its LAST output must be the split marker, its payout
+//!    output must carry exactly the plan amount, and its signature must
+//!    verify over the ADR 004 preimage (fork value + chain anchor).
+//! 5. Mine the payout tx into a block — accepted on-chain.
+//! 6. Repeat with block 2's coinbase at fork value 0 (marker present,
+//!    anchor correct) — `sendrawtransaction` must reject it with a
+//!    signature error.
 //!
-//! This test is `#[ignore]`d so the default `cargo test` never needs a node:
+//! This test is `#[ignore]`d so the default `cargo test` never needs a node.
+//! The crate builds against the pre-release bitcoinsuite-core 0.3.0 (see
+//! the `[patch.crates-io]` override in Cargo.toml), which needs Rust >= 1.87
+//! (`u64::is_multiple_of`) — run with the 1.99.0 toolchain:
 //!
 //! ```sh
-//! CC=gcc-13 cargo +1.99.0 test -p stratum-server-nng \
+//! RUSTUP_TOOLCHAIN=1.99.0 cargo test -j 1 \
 //!     --test regtest_payout_signing -- --ignored --nocapture
 //! ```
 //!
 //! Env overrides:
-//! - `LOTUSD_BIN`: lotusd binary (default: the sibling `../lotusd` build)
+//! - `LOTUSD_BIN`: lotusd binary (default: the DEV-456 ADR 004 build
+//!   `/home/matthew/Documents/Code/lotusia/lotusd-dev-456/build-gcc14/src/lotusd`)
 //! - `DEV343_RPC_PORT`: RPC port base (default: 38400 + pid % 2000)
 
 use bitcoinsuite_core::{
-    ecc::{Ecc, SecKey},
-    Hashed, Script, Sha256, ShaRmd160,
+    ecc::{Ecc, PubKey, SecKey},
+    is_split_marker_output, BitcoinCode, BytesMut, Hashed, Script, Sha256d, ShaRmd160, SigHashType,
+    SignData, SignField, SPLIT_MARKER_VALUE, UnhashedTx, UnsignedTx,
 };
 use bitcoinsuite_ecc_secp256k1::EccSecp256k1;
 use serde_json::{json, Value};
@@ -37,25 +51,32 @@ use std::{
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
 };
-use stratum_server_nng::constants::CHAIN_FORK_ID as POOL_CHAIN_FORK_ID;
+use stratum_server_nng::constants::{default_chain_anchor_hex, CHAIN_FORK_ID as POOL_CHAIN_FORK_ID};
 use stratum_server_nng::node_integration::JsonRpcClient;
 use stratum_server_nng::payout::plan::{PayoutOutput, PayoutPlan};
 use stratum_server_nng::payout::signer::internal::InternalSigner;
-use stratum_server_nng::payout::signer::{SignedBatchData, Signer};
+use stratum_server_nng::payout::signer::{
+    parse_chain_anchor_hex, resolve_chain_anchor, SignedBatchData, Signer,
+};
 
 const RPC_USER: &str = "dev343";
 const RPC_PASSWORD: &str = "dev343-regtest-password";
 /// Known secret key the pool signer uses: scalar 1.
 const SECKEY_HEX: &str = "0101010101010101010101010101010101010101010101010101010101010101";
 const FEE_SATS: i64 = 1_000;
+/// The ADR 004 lotusd build (split marker + chain anchor rules).
+const DEFAULT_LOTUSD_BIN: &str =
+    "/home/matthew/Documents/Code/lotusia/lotusd-dev-456/build-gcc14/src/lotusd";
 
-/// Locate the lotusd binary: `LOTUSD_BIN`, then the sibling checkout
-/// relative to this crate (tests run with cwd = crate root).
+/// Locate the lotusd binary: `LOTUSD_BIN`, then the DEV-456 ADR 004 build,
+/// then the sibling checkout (tests run with cwd = crate root).
 fn lotusd_bin() -> String {
     if let Ok(path) = std::env::var("LOTUSD_BIN") {
         return path;
     }
     for candidate in [
+        DEFAULT_LOTUSD_BIN,
+        "../lotusd/build-gcc14/src/lotusd",
         "../lotusd/build-clang/src/lotusd",
         "../../lotusd/build-clang/src/lotusd",
     ] {
@@ -92,6 +113,7 @@ impl Drop for NodeGuard {
 /// the string and the node sees just the output script.
 /// The encoding gap is tracked separately (DEV-355) and NOT fixed here.
 fn lotusd_native_p2pkh_address(script: &Script) -> String {
+    use bitcoinsuite_core::Sha256;
     let payload = script.bytecode();
     let mut checksum_preimage = Vec::new();
     checksum_preimage.extend_from_slice(b"lotus");
@@ -195,7 +217,8 @@ fn spendable_coinbase_vout(raw_tx: &Value) -> (u32, i64, String) {
 }
 
 /// Build a `SignedBatchData` spending `coinbase` back to the pool address
-/// (`coinbase_amount - 1000` sats) with the given chain fork id.
+/// (`coinbase_amount - 1000` sats) with the given chain fork id and chain
+/// anchor.
 fn batch_data(
     coinbase_txid: String,
     coinbase_vout: u32,
@@ -203,6 +226,7 @@ fn batch_data(
     coinbase_script_pubkey_hex: String,
     payout_address: String,
     chain_fork_id: u32,
+    chain_anchor: [u8; 32],
 ) -> SignedBatchData {
     SignedBatchData {
         plan: PayoutPlan {
@@ -228,7 +252,60 @@ fn batch_data(
         coinbase_amount,
         coinbase_script_pubkey_hex,
         chain_fork_id,
+        chain_anchor,
     }
+}
+
+/// Build and sign a spend of one P2PKH coinbase output with the SAME
+/// fork-id + anchor commitments the production signer uses, but WITHOUT the
+/// split marker: the negative control proving the node's
+/// `bad-txns-split-marker-missing` rejection is about the missing marker
+/// (the signature itself is valid).
+fn build_unmarked_spend(
+    coinbase_txid: String,
+    coinbase_vout: u32,
+    coinbase_amount: i64,
+    coinbase_script: &Script,
+    seckey: &SecKey,
+    pubkey: &PubKey,
+    chain_fork_id: u32,
+    chain_anchor: [u8; 32],
+    payout_script: &Script,
+) -> UnhashedTx {
+    use bitcoinsuite_core::{OutPoint, P2PKHSignatory, SequenceNo, TxBuilder, TxBuilderInput, TxBuilderOutput, TxInput, TxOutput};
+
+    let ecc = EccSecp256k1::default();
+    let sig_hash_type = SigHashType::ALL_BIP143.with_fork_value(chain_fork_id);
+    let tx_builder = TxBuilder {
+        version: 2,
+        inputs: vec![TxBuilderInput::new(
+            TxInput {
+                prev_out: OutPoint {
+                    txid: Sha256d::from_hex_be(&coinbase_txid).expect("valid coinbase txid"),
+                    out_idx: coinbase_vout,
+                },
+                script: Script::default(),
+                sequence: SequenceNo::finalized(),
+                sign_data: Some(SignData::new(vec![
+                    SignField::Value(coinbase_amount),
+                    SignField::OutputScript(coinbase_script.clone()),
+                ])),
+            },
+            Box::new(P2PKHSignatory {
+                seckey: seckey.clone(),
+                pubkey: pubkey.clone(),
+                sig_hash_type,
+            }),
+        )],
+        outputs: vec![TxBuilderOutput::Fixed(TxOutput {
+            value: coinbase_amount - FEE_SATS,
+            script: payout_script.clone(),
+        })],
+        lock_time: 0,
+    };
+    tx_builder
+        .sign_adr004(&ecc, FEE_SATS, 546, chain_anchor)
+        .expect("unmarked control tx should sign")
 }
 
 #[tokio::test]
@@ -262,6 +339,10 @@ async fn regtest_payout_signing_acceptance() -> Result<(), Box<dyn std::error::E
             // Replay protection active from genesis: every sighash must
             // commit to CHAIN_FORK_ID.
             "-replayprotectionactivationtime=0",
+            // Split marker + chain anchor rules active from genesis: every
+            // non-coinbase tx must END with the marker and every signature
+            // preimage must end with the chain anchor.
+            "-splitmarkeractivationtime=0",
             "-server",
             &format!("-rpcuser={RPC_USER}"),
             &format!("-rpcpassword={RPC_PASSWORD}"),
@@ -353,9 +434,32 @@ async fn regtest_payout_signing_acceptance() -> Result<(), Box<dyn std::error::E
         "get_chain_fork_id must resolve CHAIN_FORK_ID against the active node"
     );
 
-    // Fetch both coinbases: block 1 for the accepted (fork-id) spend,
-    // block 2 for the rejected (fork-0) spend — separate outpoints so the
-    // fork-0 rejection is a genuine signature failure, not a conflict.
+    // Resolve the chain anchor (ADR 004, rule 2) through the production
+    // resolver: the pool's regtest network default must equal the node's
+    // `getblockhash 0` (regtest anchors at its genesis block).
+    let genesis_hash = rpc
+        .getblockhash(0)
+        .await?
+        .expect("genesis block exists");
+    assert_eq!(
+        default_chain_anchor_hex("regtest"),
+        genesis_hash,
+        "pool regtest chain-anchor default must equal the node's getblockhash 0"
+    );
+    let chain_anchor = resolve_chain_anchor("regtest", None)?;
+    let chain_anchor_from_node = parse_chain_anchor_hex(&genesis_hash)?;
+    assert_eq!(
+        chain_anchor, chain_anchor_from_node,
+        "resolve_chain_anchor(regtest) must match the node's anchor block hash"
+    );
+    println!(
+        "chain anchor (regtest genesis, internal byte order): {}",
+        hex::encode(chain_anchor)
+    );
+
+    // Fetch both coinbases: block 1 for the marker cases, block 2 for the
+    // fork-0 rejection — separate outpoints so the fork-0 rejection is a
+    // genuine signature failure, not a conflict.
     // Coinbases are read from `getblock <hash> 2` (verbosity 2 embeds full
     // tx JSON): this node build has no -txindex, so `getrawtransaction`
     // by txid only resolves mempool transactions.
@@ -384,21 +488,57 @@ async fn regtest_payout_signing_acceptance() -> Result<(), Box<dyn std::error::E
     // Build the production signer over the known key
     let signer = InternalSigner::new(SECKEY_HEX, std::sync::Arc::new(rpc), FEE_SATS)?;
 
-    // 1) CHAIN_FORK_ID spend must be accepted into the mempool
+    // 1) A payout WITHOUT the split marker (fork id + anchor signed) must be
+    //    rejected `bad-txns-split-marker-missing`. Submitted first, while the
+    //    outpoint is still unspent, so the rejection is about the marker.
     let (txid1, vout1, amount1, script1) = coinbases.remove(0);
-    let data_fork_id = batch_data(
-        txid1,
+    let coinbase_script1 = Script::from_slice(&hex::decode(&script1)?);
+    let unmarked = build_unmarked_spend(
+        txid1.clone(),
         vout1,
         amount1,
-        script1,
+        &coinbase_script1,
+        &seckey,
+        &pubkey,
+        POOL_CHAIN_FORK_ID,
+        chain_anchor,
+        &pool_address.script(),
+    );
+    let mut unmarked_hex_buf = BytesMut::new();
+    unmarked.ser_to(&mut unmarked_hex_buf);
+    let missing_marker_error = match raw_rpc(
+        &http,
+        &rpc_url,
+        "sendrawtransaction",
+        json!([hex::encode(unmarked_hex_buf.freeze())]),
+    )
+    .await
+    {
+        Ok(txid) => panic!("unmarked payout unexpectedly accepted: {txid}"),
+        Err(err) => err,
+    };
+    println!("missing-marker rejection: {missing_marker_error}");
+    assert!(
+        missing_marker_error.contains("bad-txns-split-marker-missing"),
+        "unmarked payout must be rejected bad-txns-split-marker-missing, got: {missing_marker_error}"
+    );
+
+    // 2) The production InternalSigner payout (marker last, fork id + anchor
+    //    signed) must be accepted into the mempool.
+    let data_fork_id = batch_data(
+        txid1.clone(),
+        vout1,
+        amount1,
+        script1.clone(),
         pool_address.as_str().to_string(),
         POOL_CHAIN_FORK_ID,
+        chain_anchor,
     );
     let accepted_txid = signer
         .sign_and_submit(&data_fork_id)
         .await
-        .expect("CHAIN_FORK_ID spend must be accepted");
-    println!("accepted txid (CHAIN_FORK_ID): {accepted_txid}");
+        .expect("marked + anchored payout must be accepted");
+    println!("accepted txid (marker + CHAIN_FORK_ID + anchor): {accepted_txid}");
 
     let mempool = raw_rpc(&http, &rpc_url, "getrawmempool", json!([])).await?;
     assert!(
@@ -410,7 +550,169 @@ async fn regtest_payout_signing_acceptance() -> Result<(), Box<dyn std::error::E
         "accepted txid not in mempool: {mempool}"
     );
 
-    // 2) Fork-0 spend of the second coinbase must be rejected
+    // 3) Inspect the accepted transaction: the LAST output is the split
+    //    marker, the payout output carries exactly the plan amount, and the
+    //    signature verifies over the ADR 004 preimage (fork value + chain
+    //    anchor). Fetch the raw hex now, while the tx is in the mempool
+    //    (this node has no -txindex).
+    let payout_tx_hex = raw_rpc(
+        &http,
+        &rpc_url,
+        "getrawtransaction",
+        json!([accepted_txid]),
+    )
+    .await?
+    .as_str()
+    .expect("raw tx hex")
+    .to_string();
+    let tx_bytes = hex::decode(&payout_tx_hex)?;
+    let mut raw_tx = bitcoinsuite_core::Bytes::from(tx_bytes);
+    let mut parsed_tx = UnhashedTx::deser(&mut raw_tx).expect("payout hex should parse as a tx");
+
+    assert_eq!(
+        parsed_tx.outputs.len(),
+        2,
+        "payout tx must have exactly 1 payout output + marker"
+    );
+    let last_output = parsed_tx.outputs.last().expect("tx has outputs");
+    assert!(
+        is_split_marker_output(last_output),
+        "payout tx's LAST output must be the split marker"
+    );
+    assert_eq!(
+        last_output.value, SPLIT_MARKER_VALUE,
+        "split marker must carry exactly -2 satoshis"
+    );
+    let payout_amount = amount1 - FEE_SATS;
+    assert_eq!(
+        parsed_tx.outputs[0].value, payout_amount,
+        "payout output must carry exactly the plan amount (marker excluded from accounting)"
+    );
+    assert_eq!(
+        parsed_tx.outputs[0].script.bytecode().hex(),
+        p2pkh_script.bytecode().hex(),
+        "payout output must pay the plan address"
+    );
+
+    // Signature verification: reattach the ephemeral sign_data (not
+    // serialized in raw txs), recompute the ADR 004 preimage the way an
+    // activated node does, and verify the schnorr signature with the real
+    // secp256k1.
+    parsed_tx.inputs[0].sign_data = Some(SignData::new(vec![
+        SignField::Value(amount1),
+        SignField::OutputScript(coinbase_script1.clone()),
+    ]));
+    let sig_hash_type = SigHashType::ALL_BIP143.with_fork_value(POOL_CHAIN_FORK_ID);
+    let mut verify_tx = UnsignedTx::new(parsed_tx.clone());
+    let preimage = verify_tx
+        .input_at(0)
+        .sighash_preimage_adr004(sig_hash_type, None, chain_anchor)
+        .expect("ADR 004 preimage should build");
+    assert_eq!(
+        &preimage.bytes[preimage.bytes.len() - 32..],
+        &chain_anchor[..],
+        "preimage must end with the chain anchor (ADR 004 rule 2)"
+    );
+    let sighash = bitcoinsuite_core::Sha256d::digest(preimage.bytes);
+
+    let (pubkey_bytes, sig) = parsed_tx.inputs[0]
+        .script
+        .parse_p2pkh_spend()
+        .expect("input script should be a P2PKH spend");
+    assert_eq!(
+        pubkey_bytes.as_ref(),
+        pubkey.as_slice(),
+        "scriptSig pubkey must be the pool signer's pubkey"
+    );
+    assert_eq!(sig.len(), 65, "signature should be 64 bytes + type byte");
+    assert_eq!(sig[64], 0x41, "appended sighash byte must be 0x41 (ALL|BIP143; fork id applied by lotusd)");
+    let sig_core: bitcoinsuite_core::Bytes = sig[..64].to_vec().into();
+    ecc.schnorr_verify(&pubkey, sighash.byte_array().clone(), &sig_core)
+        .expect("payout signature must verify over the fork-value + anchor sighash");
+
+    // Negative control: the same signature must NOT verify over a preimage
+    // committed to a DIFFERENT chain anchor — proof the anchor is bound in.
+    let mut verify_tx_wrong_anchor = UnsignedTx::new(parsed_tx.clone());
+    let preimage_wrong_anchor = verify_tx_wrong_anchor
+        .input_at(0)
+        .sighash_preimage_adr004(sig_hash_type, None, [0xAA; 32])
+        .expect("ADR 004 preimage (wrong anchor) should build");
+    let sighash_wrong_anchor = bitcoinsuite_core::Sha256d::digest(preimage_wrong_anchor.bytes);
+    match ecc.schnorr_verify(&pubkey, sighash_wrong_anchor.byte_array().clone(), &sig_core) {
+        Err(bitcoinsuite_core::ecc::VerifySignatureError::IncorrectSignature) => {}
+        result => panic!("wrong-anchor sighash unexpectedly verified: {result:?}"),
+    }
+
+    // Fee sanity: the marker is excluded from the value sums, so the
+    // implicit fee is exactly input - non-marker outputs = the plan's
+    // FEE_SATS — the marker costs the payouts nothing.
+    let non_marker_sum: i64 = parsed_tx.outputs[..parsed_tx.outputs.len() - 1]
+        .iter()
+        .map(|o| o.value)
+        .sum();
+    assert_eq!(
+        amount1 - non_marker_sum,
+        FEE_SATS,
+        "implicit fee must be exactly FEE_SATS (marker excluded from all sums)"
+    );
+    assert_eq!(
+        non_marker_sum,
+        amount1 - FEE_SATS,
+        "payout tx must spend the full coinbase minus the fee"
+    );
+
+    // 4) Mine the payout tx into a block — accepted on-chain.
+    let tip_before = raw_rpc(&http, &rpc_url, "getblockcount", json!([]))
+        .await?
+        .as_i64()
+        .unwrap();
+    raw_rpc(
+        &http,
+        &rpc_url,
+        "generatetoaddress",
+        json!([1, funding_address]),
+    )
+    .await?;
+    let tip_after = raw_rpc(&http, &rpc_url, "getblockcount", json!([]))
+        .await?
+        .as_i64()
+        .unwrap();
+    assert_eq!(tip_after, tip_before + 1);
+    let mined_block_hash = raw_rpc(&http, &rpc_url, "getblockhash", json!([tip_after]))
+        .await?
+        .as_str()
+        .expect("mined block hash")
+        .to_string();
+    let mined_block = raw_rpc(&http, &rpc_url, "getblock", json!([mined_block_hash, 2])).await?;
+    assert!(
+        mined_block["tx"]
+            .as_array()
+            .expect("mined block tx array")
+            .iter()
+            .any(|tx| tx["txid"].as_str() == Some(accepted_txid.as_str())),
+        "payout tx not in mined block: {mined_block}"
+    );
+    let mined_tx = raw_rpc(
+        &http,
+        &rpc_url,
+        "getrawtransaction",
+        json!([accepted_txid, true, mined_block_hash]),
+    )
+    .await?;
+    let confirmations = mined_tx["confirmations"].as_i64().unwrap_or(0);
+    assert!(
+        confirmations >= 1,
+        "marked payout not confirmed: {mined_tx}"
+    );
+    println!(
+        "marked payout confirmed in block {mined_block_hash} at height {tip_after} \
+         ({} confirmation(s))",
+        confirmations
+    );
+
+    // 5) Fork-0 spend of the second coinbase (marker + anchor present, fork
+    //    value 0) must be rejected — the marker rules pass, the signature
+    //    check fails.
     let (txid2, vout2, amount2, script2) = coinbases.remove(0);
     let data_fork_0 = batch_data(
         txid2,
@@ -419,6 +721,7 @@ async fn regtest_payout_signing_acceptance() -> Result<(), Box<dyn std::error::E
         script2,
         pool_address.as_str().to_string(),
         0,
+        chain_anchor,
     );
     let fork_0_error = match signer.sign_and_submit(&data_fork_0).await {
         Ok(txid) => panic!("fork-0 spend unexpectedly accepted: {txid}"),
@@ -429,13 +732,17 @@ async fn regtest_payout_signing_acceptance() -> Result<(), Box<dyn std::error::E
         fork_0_error.contains("JSON-RPC error"),
         "fork-0 spend must be rejected by sendrawtransaction, got: {fork_0_error}"
     );
+    assert!(
+        !fork_0_error.contains("bad-txns-split-marker-missing"),
+        "fork-0 rejection must be a signature failure, not a missing marker, got: {fork_0_error}"
+    );
 
-    // The mempool must still contain exactly the fork-id spend
+    // The mempool must now be empty: the marked payout was mined and both
+    // rejects never entered it.
     let mempool_after = raw_rpc(&http, &rpc_url, "getrawmempool", json!([])).await?;
-    assert_eq!(
-        mempool_after.as_array().map(Vec::len),
-        Some(1),
-        "only the CHAIN_FORK_ID spend should be in the mempool: {mempool_after}"
+    assert!(
+        mempool_after.as_array().map(Vec::is_empty).unwrap_or(false),
+        "mempool must be empty after the payout was mined: {mempool_after}"
     );
 
     Ok(())

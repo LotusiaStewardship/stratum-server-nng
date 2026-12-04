@@ -5,8 +5,8 @@ use std::sync::Arc;
 use bitcoinsuite_core::{
     ecc::{Ecc, PubKey, SecKey},
     BitcoinCode, BytesMut, Hashed, LotusAddress, OutPoint, P2PKHSignatory, Script, SequenceNo,
-    Sha256d, SigHashType, SignData, SignField, TxBuilder, TxBuilderInput, TxBuilderOutput, TxInput,
-    TxOutput,
+    Sha256d, SigHashType, SignData, SignField, TxBuilder, TxBuilderInput, TxBuilderOutput,
+    TxInput, TxOutput, UnhashedTx,
 };
 use bitcoinsuite_ecc_secp256k1::EccSecp256k1;
 
@@ -18,8 +18,11 @@ use crate::payout_info;
 /// in-process private key.
 ///
 /// The private key is provided as hex (64 chars) or WIF format at
-/// construction time. Transaction building uses `bitcoinsuite-core` types.
-/// Broadcasting goes through the configured Lotus JSON-RPC node.
+/// construction time. Transaction building uses `bitcoinsuite-core` types
+/// under the ADR 004 rules: the split marker (rule 1) is appended as the
+/// LAST output and the chain anchor (rule 2) is committed to in every
+/// signature preimage via `TxBuilder::sign_adr004`. Broadcasting goes
+/// through the configured Lotus JSON-RPC node.
 pub struct InternalSigner {
     seckey: SecKey,
     pubkey: PubKey,
@@ -62,13 +65,8 @@ impl InternalSigner {
 #[async_trait]
 impl Signer for InternalSigner {
     async fn sign_and_submit(&self, data: &SignedBatchData) -> Result<String> {
-        let ecc = EccSecp256k1::default();
-
         // Build and sign the payout transaction
-        let tx_builder = self.build_payout_tx(data)?;
-        let signed_tx = tx_builder
-            .sign(&ecc, self.tx_fee_per_kb, crate::constants::DUST_LIMIT)
-            .map_err(|e| anyhow::anyhow!("transaction signing failed: {}", e))?;
+        let signed_tx = self.build_signed_payout_tx(data)?;
 
         // Serialize to hex
         let mut buf = BytesMut::new();
@@ -89,6 +87,19 @@ impl Signer for InternalSigner {
 }
 
 impl InternalSigner {
+    /// Build and sign the payout transaction without broadcasting.
+    ///
+    /// Public so operators (and tests) can inspect exactly what would be
+    /// broadcast: the split marker as the last output, and signatures
+    /// committed to the batch's chain fork id and chain anchor.
+    pub fn build_signed_payout_tx(&self, data: &SignedBatchData) -> Result<UnhashedTx> {
+        let ecc = EccSecp256k1::default();
+        let tx_builder = self.build_payout_tx(data)?;
+        tx_builder
+            .sign_adr004(&ecc, self.tx_fee_per_kb, crate::constants::DUST_LIMIT, data.chain_anchor)
+            .map_err(|e| anyhow::anyhow!("transaction signing failed: {}", e))
+    }
+
     /// Build an unsigned payout transaction with signatories attached.
     fn build_payout_tx(&self, data: &SignedBatchData) -> Result<TxBuilder> {
         // Safety guard: refuse to build a tx with zero miner outputs.
@@ -116,6 +127,9 @@ impl InternalSigner {
             // Commit to the replay-protection chain fork id resolved for this
             // batch: fork value 0 before activation, CHAIN_FORK_ID at/after.
             // lotusd rejects payouts whose sighash carries the wrong fork value.
+            // The ADR 004 chain anchor is committed additionally by
+            // `sign_adr004`, which appends the anchor block hash to every
+            // preimage (rule 2).
             sig_hash_type: SigHashType::ALL_BIP143.with_fork_value(data.chain_fork_id),
         };
 
@@ -156,6 +170,18 @@ impl InternalSigner {
                 builder.outputs.push(TxBuilderOutput::Leftover(fee_script));
             }
         }
+
+        // -- Split marker (ADR 004, rule 1): appended as the LAST output,
+        // after every payout and fee output. lotusd refuses any
+        // non-coinbase transaction that does not end with the marker
+        // (`bad-txns-split-marker-missing`) once the split-marker rules are
+        // active, and refuses a marker anywhere but last or with any value
+        // but -2 (`bad-txns-split-marker`). The marker carries -2 satoshis
+        // and is excluded from every value and fee sum by the 0.3.0 builder
+        // (matching lotusd's GetValueOut), so it costs the payouts nothing:
+        // miner outputs keep exactly their plan amounts and the pool fee
+        // output absorbs the whole transaction fee.
+        builder.outputs.push(TxBuilderOutput::split_marker());
 
         Ok(builder)
     }
@@ -260,6 +286,7 @@ mod tests {
             coinbase_script_pubkey_hex: "76a914000000000000000000000000000000000000000088ac"
                 .to_string(),
             chain_fork_id: crate::constants::CHAIN_FORK_ID,
+            chain_anchor: [0x42u8; 32],
         }
     }
 
@@ -445,11 +472,13 @@ mod tests {
     }
 
     /// The emitted payout transaction must commit to the batch's chain fork
-    /// id: parse the tx hex sent to the mock RPC, recompute the BIP143
-    /// sighash preimage with bitcoinsuite-core, and verify the schnorr
-    /// signature over the fork-value sighash with the real secp256k1.
-    /// Additionally asserts the sighash-type byte stays 0x41 and the
-    /// preimage tail is the little-endian (fork_value << 8 | 0x41) encoding.
+    /// id AND the batch's chain anchor (ADR 004 rules 2 and 3): parse the tx
+    /// hex sent to the mock RPC, recompute the ADR 004 BIP143 sighash
+    /// preimage with bitcoinsuite-core, and verify the schnorr signature
+    /// over the fork-value + anchor sighash with the real secp256k1.
+    /// Additionally asserts the sighash-type byte stays 0x41, the preimage
+    /// ends with the little-endian (fork_value << 8 | 0x41) encoding followed
+    /// by the 32-byte anchor in internal byte order.
     #[tokio::test]
     async fn test_internal_signer_commits_to_chain_fork_id() {
         use bitcoinsuite_core::{Sha256d, UnhashedTx, UnsignedTx};
@@ -510,13 +539,14 @@ mod tests {
             SignField::OutputScript(coinbase_script),
         ]));
 
-        // Recompute the sighash the way the node would, at the batch's fork value
+        // Recompute the sighash the way an ADR 004 node would: BIP143
+        // preimage at the batch's fork value with the chain anchor appended.
         let sig_hash_type = SigHashType::ALL_BIP143.with_fork_value(data.chain_fork_id);
         let mut verify_tx = UnsignedTx::new(parsed_tx.clone());
         let preimage = verify_tx
             .input_at(0)
-            .sighash_preimage(sig_hash_type, None)
-            .expect("BIP143 preimage should build");
+            .sighash_preimage_adr004(sig_hash_type, None, data.chain_anchor)
+            .expect("ADR 004 BIP143 preimage should build");
         let sighash_fork_id = Sha256d::digest(preimage.bytes.clone());
 
         // Extract (pubkey, signature) from the broadcast scriptSig
@@ -533,21 +563,29 @@ mod tests {
             "appended sighash byte must be 0x41 (lotusd applies CHAIN_FORK_ID internally)"
         );
 
-        // Preimage tail: 4-byte little-endian (fork_value << 8 | 0x41)
+        // Preimage tail: the 4-byte little-endian (fork_value << 8 | 0x41)
+        // sighash type, followed by the 32-byte chain anchor (internal byte
+        // order) — the ADR 004 rule 2 commitment.
         let expected_tail_bytes = sig_hash_type.to_u32(); // 0x414c4f54 for CHAIN_FORK_ID
         let mut tail = bitcoinsuite_core::BytesMut::new();
         expected_tail_bytes.ser_to(&mut tail);
         assert_eq!(
-            &preimage.bytes[preimage.bytes.len() - 4..],
+            &preimage.bytes[preimage.bytes.len() - 36..preimage.bytes.len() - 32],
             tail.as_slice(),
-            "preimage tail must be the LE sighash type incl. fork value"
+            "preimage tail must end ...LE sighash type incl. fork value, then anchor"
         );
         assert_eq!(
             expected_tail_bytes, 0x4c4f_5441,
             "sanity: (CHAIN_FORK_ID << 8) | 0x41"
         );
+        assert_eq!(
+            &preimage.bytes[preimage.bytes.len() - 32..],
+            &data.chain_anchor[..],
+            "preimage must end with the 32-byte chain anchor (ADR 004 rule 2)"
+        );
 
-        // The signature verifies over the fork-value sighash (real secp256k1)
+        // The signature verifies over the fork-value + anchor sighash (real
+        // secp256k1)
         let ecc = EccSecp256k1::default();
         let signer_seckey = ecc
             .seckey_from_array([
@@ -568,14 +606,33 @@ mod tests {
             sighash_fork_id.byte_array().clone(),
             &sig_core,
         )
-        .expect("signature must verify over the fork-value sighash");
+        .expect("signature must verify over the fork-value + anchor sighash");
 
-        // Negative control: the same signature must NOT verify over the
-        // fork-0 sighash — proof the fork value is actually committed.
+        // Negative control 1: the same signature must NOT verify over the
+        // ADR 003 sighash (no anchor) — proof the anchor is actually
+        // committed.
+        let mut verify_tx_no_anchor = UnsignedTx::new(parsed_tx.clone());
+        let preimage_no_anchor = verify_tx_no_anchor
+            .input_at(0)
+            .sighash_preimage(sig_hash_type, None)
+            .expect("ADR 003 preimage should build");
+        let sighash_no_anchor = Sha256d::digest(preimage_no_anchor.bytes);
+        match ecc.schnorr_verify(
+            &signer_pubkey,
+            sighash_no_anchor.byte_array().clone(),
+            &sig_core,
+        ) {
+            Err(bitcoinsuite_core::ecc::VerifySignatureError::IncorrectSignature) => {}
+            result => panic!("anchor-less sighash unexpectedly verified: {result:?}"),
+        }
+
+        // Negative control 2: the same signature must NOT verify over the
+        // fork-0 sighash (still anchored) — proof the fork value is
+        // actually committed.
         let mut verify_tx_fork0 = UnsignedTx::new(parsed_tx);
         let preimage_fork0 = verify_tx_fork0
             .input_at(0)
-            .sighash_preimage(SigHashType::ALL_BIP143, None)
+            .sighash_preimage_adr004(SigHashType::ALL_BIP143, None, data.chain_anchor)
             .expect("BIP143 fork-0 preimage should build");
         let sighash_fork0 = Sha256d::digest(preimage_fork0.bytes);
         match ecc.schnorr_verify(
@@ -586,5 +643,111 @@ mod tests {
             Err(bitcoinsuite_core::ecc::VerifySignatureError::IncorrectSignature) => {}
             result => panic!("fork-0 sighash unexpectedly verified: {result:?}"),
         }
+    }
+
+    /// The payout transaction must END with the split marker (ADR 004,
+    /// rule 1), and the marker must cost the payouts nothing: miner outputs
+    /// carry exactly their plan amounts, the pool fee output absorbs the
+    /// transaction fee, and the marker's -2 satoshis are excluded from the
+    /// value sums by the builder.
+    #[tokio::test]
+    async fn test_internal_signer_appends_split_marker_last() {
+        use bitcoinsuite_core::{is_split_marker_output, SPLIT_MARKER_VALUE};
+
+        let expected_txid = "d1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2";
+        let (url, captured) = spawn_mock_rpc(json!({
+            "result": expected_txid,
+            "error": null,
+            "id": 1
+        }))
+        .await;
+
+        let rpc_client = Arc::new(JsonRpcClient::new(&url, "lotus", "lotus"));
+        let signer = InternalSigner::new(
+            "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+            rpc_client,
+            1000,
+        )
+        .expect("InternalSigner construction should succeed");
+
+        // Fixture with enough headroom above the dust limit that the pool
+        // fee output (Leftover) survives the builder's fee math:
+        // 100000 input = 60000 + 38000 miner payouts + 2000 pool fee.
+        let mut data = test_signed_batch_data();
+        data.coinbase_amount = 100_000;
+        data.plan.gross_reward = 100_000;
+        data.plan.pool_fee_amount = 2_000;
+        data.plan.outputs[0].amount = 60_000;
+        data.plan.outputs[1].amount = 38_000;
+        signer
+            .sign_and_submit(&data)
+            .await
+            .expect("sign_and_submit should succeed");
+
+        let captured_body = captured
+            .lock()
+            .unwrap()
+            .take()
+            .expect("mock RPC should have received a request");
+        let captured_json: serde_json::Value =
+            serde_json::from_str(extract_json_body(&captured_body).unwrap_or("{}"))
+                .unwrap_or_default();
+        let tx_hex = captured_json["params"][0]
+            .as_str()
+            .expect("first param should be tx hex");
+
+        let tx_bytes = hex::decode(tx_hex).expect("tx hex should decode");
+        let tx_size_bytes = tx_bytes.len();
+        let mut raw = bitcoinsuite_core::Bytes::from(tx_bytes);
+        let tx = UnhashedTx::deser(&mut raw).expect("broadcast hex should parse as a tx");
+
+        // Shape: 2 miner outputs + pool fee output (Leftover) + marker.
+        assert_eq!(
+            tx.outputs.len(),
+            4,
+            "tx must have exactly 2 miner outputs + fee output + marker"
+        );
+
+        // Miner outputs first, in plan order, at exactly their plan amounts —
+        // the marker never eats into the payouts.
+        assert_eq!(tx.outputs[0].value, data.plan.outputs[0].amount);
+        assert_eq!(tx.outputs[1].value, data.plan.outputs[1].amount);
+
+        // The split marker is the LAST output: fixed -2 satoshis, marker
+        // script, and nowhere else in the tx.
+        let last = tx.outputs.last().expect("tx has outputs");
+        assert!(is_split_marker_output(last), "last output must be the split marker");
+        assert_eq!(last.value, SPLIT_MARKER_VALUE, "marker carries -2 satoshis");
+        assert!(
+            !tx.outputs[..tx.outputs.len() - 1]
+                .iter()
+                .any(is_split_marker_output),
+            "marker must appear only as the last output"
+        );
+
+        // The marker costs the payouts nothing: the non-marker outputs sum
+        // to the coinbase input minus exactly the transaction fee the pool
+        // absorbs (fee output is Leftover at index 2). At 1000 sat/kB the
+        // builder's fee equals the serialized size in bytes, so the fee
+        // output carries plan_fee - tx_fee.
+        let non_marker_sum: i64 = tx.outputs[..tx.outputs.len() - 1]
+            .iter()
+            .map(|o| o.value)
+            .sum();
+        let fee = data.coinbase_amount - non_marker_sum;
+        assert!(
+            fee > 0 && fee < data.plan.pool_fee_amount,
+            "pool fee output must absorb the transaction fee, got fee {fee}"
+        );
+        assert_eq!(
+            fee as usize,
+            tx_size_bytes,
+            "fee must equal tx size in bytes at 1000 sat/kB (marker excluded from sums)"
+        );
+        assert_eq!(
+            tx.outputs[2].value,
+            data.plan.pool_fee_amount - fee,
+            "fee (leftover) output carries the pool fee after the tx fee"
+        );
     }
 }
