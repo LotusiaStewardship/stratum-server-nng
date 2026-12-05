@@ -645,6 +645,81 @@ mod tests {
         }
     }
 
+    /// Zero-pool-fee payout shape (ADR 004, rule 1): with no pool fee
+    /// configured the transaction is exactly `[payout, marker]` — the
+    /// marker is last, the payout output carries its full plan amount, and
+    /// the marker's -2 satoshis stay outside every value sum.
+    #[tokio::test]
+    async fn test_internal_signer_zero_pool_fee_payout_shape() {
+        use bitcoinsuite_core::{is_split_marker_output, SPLIT_MARKER_VALUE};
+
+        let rpc_client = Arc::new(JsonRpcClient::new("http://127.0.0.1:1", "lotus", "lotus"));
+        let signer = InternalSigner::new(
+            "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+            rpc_client,
+            1000,
+        )
+        .expect("InternalSigner construction should succeed");
+
+        // Zero pool fee: no fee output is emitted and no Leftover output
+        // exists, so a single miner takes the entire gross reward.
+        let mut data = test_signed_batch_data();
+        data.plan.pool_fee_amount = 0;
+        data.plan.pool_fee_address = None;
+        data.plan.gross_reward = 50_000;
+        data.plan.outputs = vec![crate::payout::plan::PayoutOutput {
+            payout_address: lotus_addr_from_hash(1),
+            worker_id: 1,
+            amount: 50_000,
+            dust_carried_forward: 0,
+        }];
+        data.coinbase_amount = 50_000;
+
+        // build_signed_payout_tx is public so tests can inspect exactly what
+        // would be broadcast, without needing an RPC endpoint.
+        let tx = signer
+            .build_signed_payout_tx(&data)
+            .expect("zero-fee payout tx should build and sign");
+
+        // Shape: exactly [payout, marker].
+        assert_eq!(
+            tx.outputs.len(),
+            2,
+            "zero-pool-fee tx must be exactly [payout, marker]"
+        );
+        assert!(!is_split_marker_output(&tx.outputs[0]), "first output must be the payout");
+
+        // The payout output carries exactly its plan amount — the marker
+        // never eats into it.
+        assert_eq!(
+            tx.outputs[0].value,
+            data.plan.outputs[0].amount,
+            "payout output must carry exactly the plan amount"
+        );
+
+        // The marker is the LAST output: -2 satoshis, marker script, once.
+        let last = tx.outputs.last().expect("tx has outputs");
+        assert!(is_split_marker_output(last), "last output must be the split marker");
+        assert_eq!(last.value, SPLIT_MARKER_VALUE, "marker carries -2 satoshis");
+
+        // Exact arithmetic: the non-marker output sum equals the coinbase
+        // input minus the (zero) pool fee.
+        let non_marker_sum: i64 = tx.outputs[..tx.outputs.len() - 1]
+            .iter()
+            .map(|o| o.value)
+            .sum();
+        assert_eq!(
+            non_marker_sum,
+            data.coinbase_amount - data.plan.pool_fee_amount,
+            "non-marker outputs must sum to coinbase minus pool fee"
+        );
+        // The implied transaction fee is exactly 0: without a Leftover
+        // output the builder has nothing to deduct the fee from, so the
+        // payout output keeps its full plan amount.
+        let fee = data.coinbase_amount - non_marker_sum;
+        assert_eq!(fee, 0, "no fee deduction happens without a Leftover output");
+    }
+
     /// The payout transaction must END with the split marker (ADR 004,
     /// rule 1), and the marker must cost the payouts nothing: miner outputs
     /// carry exactly their plan amounts, the pool fee output absorbs the

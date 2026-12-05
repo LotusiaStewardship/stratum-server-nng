@@ -729,6 +729,57 @@ mod tests {
     // Pool / MiningIdentity tests
     // -------------------------------------------------------------------------
 
+    /// POOL_SIGNING_CHAIN_ANCHOR overrides the `[pool.signing]` chain_anchor
+    /// value from config.toml — documents the current env > config precedence
+    /// operators rely on to repoint a running pool's payout anchor without a
+    /// config edit.
+    #[test]
+    fn test_pool_signing_chain_anchor_env_overrides_toml() {
+        let dir = TempDir::new().unwrap();
+        let toml_anchor = "00000000004111e12901565a58cf742179df60679dba1c47696ba0cff0f6927c";
+        let env_anchor = "00000000080a6c9633aae9d24b9acda10d7e6b028e7aa714069798d18ca7bad1";
+        let config_path = create_test_config(
+            &dir,
+            r#"
+            stratum_bind = "0.0.0.0:3334"
+            api_bind = "127.0.0.1:18080"
+            nng_rpc_url = "ipc:///tmp/lotusd.rpc"
+            sqlite_path = "./test.db"
+            network = "regtest"
+
+            [pool.signing]
+            chain_anchor = "00000000004111e12901565a58cf742179df60679dba1c47696ba0cff0f6927c"
+        "#,
+        );
+
+        // Save any pre-existing env values, set the overrides, load, then
+        // restore before asserting so the process env is clean again.
+        let saved_config_path = std::env::var("CONFIG_PATH").ok();
+        let saved_anchor = std::env::var("POOL_SIGNING_CHAIN_ANCHOR").ok();
+        std::env::set_var("CONFIG_PATH", &config_path);
+        std::env::set_var("POOL_SIGNING_CHAIN_ANCHOR", env_anchor);
+        let cfg = Config::load().expect("config load with env overrides should succeed");
+        match saved_config_path {
+            Some(v) => std::env::set_var("CONFIG_PATH", v),
+            None => std::env::remove_var("CONFIG_PATH"),
+        }
+        match saved_anchor {
+            Some(v) => std::env::set_var("POOL_SIGNING_CHAIN_ANCHOR", v),
+            None => std::env::remove_var("POOL_SIGNING_CHAIN_ANCHOR"),
+        }
+
+        assert_eq!(
+            cfg.pool.signing.chain_anchor.as_deref(),
+            Some(env_anchor),
+            "POOL_SIGNING_CHAIN_ANCHOR must override the TOML chain_anchor"
+        );
+        assert_ne!(
+            cfg.pool.signing.chain_anchor.as_deref(),
+            Some(toml_anchor),
+            "the TOML value must NOT win when the env var is set"
+        );
+    }
+
     #[test]
     fn test_pool_signing_chain_anchor_deserializes() {
         // Default: no chain anchor — the network default applies.
