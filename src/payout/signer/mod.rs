@@ -34,6 +34,24 @@ pub struct SignedBatchData {
     /// see `resolve_chain_anchor`) — a payout signed against the wrong
     /// anchor is rejected by every node with the rules active.
     pub chain_anchor: [u8; 32],
+    /// Second payout gate (see `resolve_split_marker_activation_time`):
+    /// whether the batch's node MTP has reached the split-marker activation
+    /// time. When true the signer ends the transaction with the split
+    /// marker and commits every signature preimage to `chain_anchor`; when
+    /// false the payout is signed marker-less and unanchored (valid while
+    /// the split-marker rules are inactive). The fork id gate
+    /// (`chain_fork_id`) is resolved independently.
+    pub split_marker_active: bool,
+}
+
+/// Resolve the split-marker activation time for the pool: an explicit
+/// config/env override wins, otherwise the network default (mainnet and
+/// regtest at the second Kings upgrade instant, testnet earlier — lotusd
+/// chainparams).
+pub fn resolve_split_marker_activation_time(network: &str, override_time: Option<i64>) -> i64 {
+    override_time.unwrap_or_else(|| {
+        crate::constants::default_split_marker_activation_time(network)
+    })
 }
 
 /// Parse a chain anchor from 64-char RPC display hex into the internal byte
@@ -123,6 +141,57 @@ mod tests {
             override_anchor.expect("override"),
             [0x11; 32],
             "explicit chain_anchor config must win over the network default"
+        );
+    }
+
+    /// Split-marker activation resolution mirrors the fork-id resolution:
+    /// network defaults (mainnet and regtest at the second Kings instant,
+    /// testnet earlier — lotusd chainparams) with the config override
+    /// winning over the default.
+    #[test]
+    fn test_resolve_split_marker_activation_time_defaults_and_override() {
+        use crate::constants::{
+            default_split_marker_activation_time, SPLIT_MARKER_ACTIVATION_MAINNET,
+            SPLIT_MARKER_ACTIVATION_TESTNET,
+        };
+
+        assert_eq!(
+            resolve_split_marker_activation_time("mainnet", None),
+            SPLIT_MARKER_ACTIVATION_MAINNET
+        );
+        assert_eq!(
+            resolve_split_marker_activation_time("testnet", None),
+            SPLIT_MARKER_ACTIVATION_TESTNET,
+            "testnet defaults to its own split-marker instant"
+        );
+        assert_eq!(
+            resolve_split_marker_activation_time("regtest", None),
+            SPLIT_MARKER_ACTIVATION_MAINNET,
+            "regtest uses the mainnet time (regtest runs override via the node flag)"
+        );
+        // Unknown networks fall back to the mainnet value (same policy as
+        // default_replay_protection_activation_time).
+        assert_eq!(
+            resolve_split_marker_activation_time("testnet4", None),
+            SPLIT_MARKER_ACTIVATION_MAINNET
+        );
+        // The defaults must match the constants module's own resolution.
+        for network in ["mainnet", "testnet", "regtest", "signet"] {
+            assert_eq!(
+                resolve_split_marker_activation_time(network, None),
+                default_split_marker_activation_time(network),
+            );
+        }
+        // Explicit override wins over every network default.
+        assert_eq!(
+            resolve_split_marker_activation_time("mainnet", Some(12345)),
+            12345,
+            "explicit split_marker_activation_time config must win over the network default"
+        );
+        assert_eq!(
+            resolve_split_marker_activation_time("testnet", Some(0)),
+            0,
+            "an override of 0 (always active, the regtest acceptance setting) must win"
         );
     }
 }

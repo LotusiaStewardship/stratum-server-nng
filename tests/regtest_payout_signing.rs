@@ -24,6 +24,20 @@
 //!    anchor correct) — `sendrawtransaction` must reject it with a
 //!    signature error.
 //!
+//! A second test (`regtest_split_marker_gate_both_sides`) runs the pool
+//! across the split-marker GATE itself, mining across the activation the way
+//! lotusd's `abc-mempool-coherence-on-activations` does: the node starts
+//! with `-splitmarkeractivationtime` in the (mock-time) future, the pool
+//! signs a marker-less + unanchored payout pre-gate (accepted), then the
+//! mocktime is advanced past the instant and more blocks are mined until the
+//! node's MTP crosses the gate, and the pool signs a marker + anchor payout
+//! post-gate (accepted, mined on-chain).
+//!
+//! Every payout carries a pool-fee output (B7): the pool refuses to build a
+//! payout without one, so the acceptance fixtures must too — the payout
+//! output carries `coinbase - FEE_SATS` and a Leftover fee output collects
+//! `FEE_SATS` minus the transaction fee.
+//!
 //! This test is `#[ignore]`d so the default `cargo test` never needs a node.
 //! The crate builds against the pre-release bitcoinsuite-core 0.3.0 (see
 //! the `[patch.crates-io]` override in Cargo.toml), which needs Rust >= 1.87
@@ -63,10 +77,41 @@ const RPC_USER: &str = "dev343";
 const RPC_PASSWORD: &str = "dev343-regtest-password";
 /// Known secret key the pool signer uses: scalar 1.
 const SECKEY_HEX: &str = "0101010101010101010101010101010101010101010101010101010101010101";
-const FEE_SATS: i64 = 1_000;
+/// Pool fee collected on every acceptance payout (B7: payouts REQUIRE a
+/// pool-fee output). Large enough that the Leftover fee output survives the
+/// builder's fee math (tx fee at 1000 sat/kB is the tx size in bytes, well
+/// under this amount).
+const FEE_SATS: i64 = 2_000;
 /// The ADR 004 lotusd build (split marker + chain anchor rules).
 const DEFAULT_LOTUSD_BIN: &str =
     "/home/matthew/Documents/Code/lotusia/lotusd-dev-456/build-gcc14/src/lotusd";
+
+/// Thin wrapper over the bitcoinsuite-core anchored signing entry point
+/// (renamed upstream to `sign_with_chain_anchor` — DEV-462 coordination).
+fn sign_anchored(
+    builder: bitcoinsuite_core::TxBuilder,
+    ecc: &dyn bitcoinsuite_core::ecc::Ecc,
+    fee_per_kb: i64,
+    dust_limit: i64,
+    chain_anchor: [u8; 32],
+) -> bitcoinsuite_core::UnhashedTx {
+    builder
+        .sign_with_chain_anchor(ecc, fee_per_kb, dust_limit, chain_anchor)
+        .expect("anchored tx should sign")
+}
+
+/// Thin wrapper over the bitcoinsuite-core anchored-preimage entry point
+/// (renamed upstream to `sighash_preimage_chain_anchor` — DEV-462
+/// coordination).
+fn anchored_preimage(
+    tx: &mut bitcoinsuite_core::UnsignedTx,
+    sig_hash_type: SigHashType,
+    chain_anchor: [u8; 32],
+) -> bitcoinsuite_core::SighashPreimage {
+    tx.input_at(0)
+        .sighash_preimage_chain_anchor(sig_hash_type, None, chain_anchor)
+        .expect("anchored BIP143 preimage should build")
+}
 
 /// Locate the lotusd binary: `LOTUSD_BIN`, then the DEV-456 ADR 004 build,
 /// then the sibling checkout (tests run with cwd = crate root).
@@ -217,8 +262,11 @@ fn spendable_coinbase_vout(raw_tx: &Value) -> (u32, i64, String) {
 }
 
 /// Build a `SignedBatchData` spending `coinbase` back to the pool address
-/// (`coinbase_amount - 1000` sats) with the given chain fork id and chain
-/// anchor.
+/// (`coinbase_amount - FEE_SATS` sats) with the given chain fork id, chain
+/// anchor, and split-marker gate state. Carries a pool-fee output (B7):
+/// `pool_fee_amount = FEE_SATS` to the pool address — the payout output
+/// keeps exactly its plan amount and the fee (Leftover) output absorbs the
+/// transaction fee.
 fn batch_data(
     coinbase_txid: String,
     coinbase_vout: u32,
@@ -227,6 +275,7 @@ fn batch_data(
     payout_address: String,
     chain_fork_id: u32,
     chain_anchor: [u8; 32],
+    split_marker_active: bool,
 ) -> SignedBatchData {
     SignedBatchData {
         plan: PayoutPlan {
@@ -236,8 +285,8 @@ fn batch_data(
             network_difficulty: 1.0,
             total_work_units: 0.0,
             gross_reward: coinbase_amount,
-            pool_fee_amount: 0,
-            pool_fee_address: None,
+            pool_fee_amount: FEE_SATS,
+            pool_fee_address: Some(payout_address.clone()),
             outputs: vec![PayoutOutput {
                 payout_address,
                 worker_id: 1,
@@ -253,6 +302,7 @@ fn batch_data(
         coinbase_script_pubkey_hex,
         chain_fork_id,
         chain_anchor,
+        split_marker_active,
     }
 }
 
@@ -303,9 +353,7 @@ fn build_unmarked_spend(
         })],
         lock_time: 0,
     };
-    tx_builder
-        .sign_adr004(&ecc, FEE_SATS, 546, chain_anchor)
-        .expect("unmarked control tx should sign")
+    sign_anchored(tx_builder, &ecc, FEE_SATS, 546, chain_anchor)
 }
 
 #[tokio::test]
@@ -533,6 +581,7 @@ async fn regtest_payout_signing_acceptance() -> Result<(), Box<dyn std::error::E
         pool_address.as_str().to_string(),
         POOL_CHAIN_FORK_ID,
         chain_anchor,
+        true,
     );
     let accepted_txid = signer
         .sign_and_submit(&data_fork_id)
@@ -571,8 +620,8 @@ async fn regtest_payout_signing_acceptance() -> Result<(), Box<dyn std::error::E
 
     assert_eq!(
         parsed_tx.outputs.len(),
-        2,
-        "payout tx must have exactly 1 payout output + marker"
+        3,
+        "payout tx must have exactly [payout, pool fee, marker] (B7: pool fee output required)"
     );
     let last_output = parsed_tx.outputs.last().expect("tx has outputs");
     assert!(
@@ -593,6 +642,15 @@ async fn regtest_payout_signing_acceptance() -> Result<(), Box<dyn std::error::E
         p2pkh_script.bytecode().hex(),
         "payout output must pay the plan address"
     );
+    assert_eq!(
+        parsed_tx.outputs[1].script.bytecode().hex(),
+        p2pkh_script.bytecode().hex(),
+        "pool fee output must pay the fee address"
+    );
+    assert!(
+        parsed_tx.outputs[1].value > 0,
+        "pool fee (Leftover) output must survive the builder's fee math with FEE_SATS headroom"
+    );
 
     // Signature verification: reattach the ephemeral sign_data (not
     // serialized in raw txs), recompute the ADR 004 preimage the way an
@@ -604,14 +662,11 @@ async fn regtest_payout_signing_acceptance() -> Result<(), Box<dyn std::error::E
     ]));
     let sig_hash_type = SigHashType::ALL_BIP143.with_fork_value(POOL_CHAIN_FORK_ID);
     let mut verify_tx = UnsignedTx::new(parsed_tx.clone());
-    let preimage = verify_tx
-        .input_at(0)
-        .sighash_preimage_adr004(sig_hash_type, None, chain_anchor)
-        .expect("ADR 004 preimage should build");
+    let preimage = anchored_preimage(&mut verify_tx, sig_hash_type, chain_anchor);
     assert_eq!(
         &preimage.bytes[preimage.bytes.len() - 32..],
         &chain_anchor[..],
-        "preimage must end with the chain anchor (ADR 004 rule 2)"
+        "preimage must end with the chain anchor (rule 2)"
     );
     let sighash = bitcoinsuite_core::Sha256d::digest(preimage.bytes);
 
@@ -633,32 +688,37 @@ async fn regtest_payout_signing_acceptance() -> Result<(), Box<dyn std::error::E
     // Negative control: the same signature must NOT verify over a preimage
     // committed to a DIFFERENT chain anchor — proof the anchor is bound in.
     let mut verify_tx_wrong_anchor = UnsignedTx::new(parsed_tx.clone());
-    let preimage_wrong_anchor = verify_tx_wrong_anchor
-        .input_at(0)
-        .sighash_preimage_adr004(sig_hash_type, None, [0xAA; 32])
-        .expect("ADR 004 preimage (wrong anchor) should build");
+    let preimage_wrong_anchor =
+        anchored_preimage(&mut verify_tx_wrong_anchor, sig_hash_type, [0xAA; 32]);
     let sighash_wrong_anchor = bitcoinsuite_core::Sha256d::digest(preimage_wrong_anchor.bytes);
     match ecc.schnorr_verify(&pubkey, sighash_wrong_anchor.byte_array().clone(), &sig_core) {
         Err(bitcoinsuite_core::ecc::VerifySignatureError::IncorrectSignature) => {}
         result => panic!("wrong-anchor sighash unexpectedly verified: {result:?}"),
     }
 
-    // Fee sanity: the marker is excluded from the value sums, so the
-    // implicit fee is exactly input - non-marker outputs = the plan's
-    // FEE_SATS — the marker costs the payouts nothing.
+    // Fee sanity: the marker is excluded from the value sums. The payout +
+    // pool-fee outputs sum to input minus the transaction fee, and the fee
+    // (Leftover) output absorbs exactly that fee: at 1000 sat/kB the tx fee
+    // equals the serialized size in bytes, so the fee output carries
+    // FEE_SATS - tx_fee.
     let non_marker_sum: i64 = parsed_tx.outputs[..parsed_tx.outputs.len() - 1]
         .iter()
         .map(|o| o.value)
         .sum();
-    assert_eq!(
-        amount1 - non_marker_sum,
-        FEE_SATS,
-        "implicit fee must be exactly FEE_SATS (marker excluded from all sums)"
-    );
+    let tx_fee = amount1 - non_marker_sum;
     assert_eq!(
         non_marker_sum,
-        amount1 - FEE_SATS,
-        "payout tx must spend the full coinbase minus the fee"
+        payout_amount + parsed_tx.outputs[1].value,
+        "non-marker outputs are exactly the payout + pool fee outputs"
+    );
+    assert!(
+        tx_fee > 0 && tx_fee < FEE_SATS,
+        "transaction fee must be positive and absorbed by the pool fee output, got {tx_fee}"
+    );
+    assert_eq!(
+        parsed_tx.outputs[1].value,
+        FEE_SATS - tx_fee,
+        "pool fee output carries FEE_SATS minus the transaction fee"
     );
 
     // 4) Mine the payout tx into a block — accepted on-chain.
@@ -722,6 +782,7 @@ async fn regtest_payout_signing_acceptance() -> Result<(), Box<dyn std::error::E
         pool_address.as_str().to_string(),
         0,
         chain_anchor,
+        true,
     );
     let fork_0_error = match signer.sign_and_submit(&data_fork_0).await {
         Ok(txid) => panic!("fork-0 spend unexpectedly accepted: {txid}"),
@@ -744,6 +805,492 @@ async fn regtest_payout_signing_acceptance() -> Result<(), Box<dyn std::error::E
         mempool_after.as_array().map(Vec::is_empty).unwrap_or(false),
         "mempool must be empty after the payout was mined: {mempool_after}"
     );
+
+    Ok(())
+}
+
+/// The split-marker gate instant for the both-sides test: far enough in the
+/// future that freshly mined blocks (real clock) are pre-gate, then the node
+/// mocktime is advanced past it (the `abc-mempool-coherence-on-activations`
+/// pattern) and more blocks are mined until MTP crosses it.
+const GATE_INSTANT: i64 = 2_000_000_000;
+
+/// Blocks mined at mocktime ≥ GATE_INSTANT so the 11-block MTP median
+/// crosses the gate (6 new blocks suffice; margin included).
+const GATE_CROSSING_BLOCKS: usize = 8;
+
+/// DEV-462 A5 acceptance: the pool operates on BOTH sides of the
+/// split-marker gate, mining across the activation like lotusd's
+/// `abc-mempool-coherence-on-activations` test.
+///
+/// The node runs with `-splitmarkeractivationtime=GATE_INSTANT` (in the
+/// mock-time future) and `-replayprotectionactivationtime=0` (fork-id gate
+/// always active), proving the two gates resolve INDEPENDENTLY:
+///
+/// 1. PRE-GATE: the pool's `JsonRpcClient::is_split_marker_active` reports
+///    false; the pool signs a payout marker-less + unanchored (fork id
+///    committed) — accepted into the mempool and mined on-chain.
+/// 2. `setmocktime(GATE_INSTANT)` + more mined blocks: the node's MTP
+///    crosses the gate; `is_split_marker_active` now reports true.
+/// 3. POST-GATE: the pool signs a payout with the split marker as the last
+///    output and the chain anchor committed — accepted into the mempool and
+///    mined on-chain.
+///
+/// Every payout carries a pool-fee output (B7). Run with the other ignored
+/// tests (see the module docs).
+#[tokio::test]
+#[ignore]
+async fn regtest_split_marker_gate_both_sides() -> Result<(), Box<dyn std::error::Error>> {
+    let lotusd_bin = lotusd_bin();
+    let mut rpc_port: u16 = std::env::var("DEV343_RPC_PORT")
+        .ok()
+        .and_then(|port| port.parse().ok())
+        .unwrap_or(38400 + (std::process::id() % 2000) as u16);
+    while std::net::TcpStream::connect_timeout(
+        &std::net::SocketAddr::from(([127, 0, 0, 1], rpc_port)),
+        Duration::from_millis(250),
+    )
+    .is_ok()
+    {
+        rpc_port = rpc_port.wrapping_add(1);
+    }
+    let p2p_port = rpc_port + 1;
+    let rpc_url = format!("http://127.0.0.1:{rpc_port}");
+    let datadir = std::env::temp_dir().join(format!(
+        "dev462-split-gate-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&datadir);
+    std::fs::create_dir_all(&datadir)?;
+
+    let child = Command::new(&lotusd_bin)
+        .args([
+            "-regtest",
+            &format!("-datadir={}", datadir.display()),
+            // Fork-id gate active from genesis: signatures always commit to
+            // CHAIN_FORK_ID, on both sides of the split-marker gate.
+            "-replayprotectionactivationtime=0",
+            // Split-marker gate in the (mock-time) future: the rules start
+            // INACTIVE and activate when MTP crosses GATE_INSTANT.
+            &format!("-splitmarkeractivationtime={GATE_INSTANT}"),
+            "-server",
+            &format!("-rpcuser={RPC_USER}"),
+            &format!("-rpcpassword={RPC_PASSWORD}"),
+            &format!("-rpcport={rpc_port}"),
+            &format!("-port={p2p_port}"),
+            "-nolisten",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let _node = NodeGuard {
+        child,
+        datadir: datadir.clone(),
+    };
+
+    let rpc = JsonRpcClient::new(&rpc_url, RPC_USER, RPC_PASSWORD);
+    let http = reqwest::Client::new();
+
+    let start = Instant::now();
+    loop {
+        match rpc.getblockcount().await {
+            Ok(height) => {
+                println!(
+                    "node up ({}s): blockcount {}",
+                    start.elapsed().as_secs(),
+                    height
+                );
+                break;
+            }
+            Err(_) if start.elapsed() < Duration::from_secs(120) => {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            Err(err) => panic!("node RPC did not come up within 120s: {err}"),
+        }
+    }
+
+    // P2PKH identity from the known secret key (shared with the pool signer).
+    let ecc = EccSecp256k1::default();
+    let seckey: SecKey = ecc
+        .seckey_from_array([1u8; 32])
+        .map_err(|e| format!("seckey: {e}"))?;
+    let pubkey = ecc.derive_pubkey(&seckey);
+    let pubkey_hash = ShaRmd160::digest(pubkey.array().into());
+    let p2pkh_script = Script::p2pkh(&pubkey_hash);
+    let funding_address = lotusd_native_p2pkh_address(&p2pkh_script);
+    let pool_address = bitcoinsuite_core::LotusAddress::from_hash(
+        "lotus",
+        bitcoinsuite_core::Net::Regtest,
+        pubkey_hash,
+    );
+
+    // Mine 101 blocks on the real clock — all PRE-GATE (wall clock is
+    // decades before GATE_INSTANT).
+    let generated = raw_rpc(
+        &http,
+        &rpc_url,
+        "generatetoaddress",
+        json!([101, funding_address]),
+    )
+    .await?;
+    assert_eq!(generated.as_array().map(Vec::len), Some(101));
+
+    // The chain anchor default must match the node (same invariant as the
+    // always-gated acceptance test): regtest anchors at genesis.
+    let genesis_hash = rpc
+        .getblockhash(0)
+        .await?
+        .expect("genesis block exists");
+    assert_eq!(default_chain_anchor_hex("regtest"), genesis_hash);
+    let chain_anchor = resolve_chain_anchor("regtest", None)?;
+
+    // PRE-GATE: the production resolver reports the rules INACTIVE.
+    let split_marker_active = rpc.is_split_marker_active(GATE_INSTANT).await?;
+    assert!(
+        !split_marker_active,
+        "freshly mined chain must be PRE-gate (MTP below the split-marker instant)"
+    );
+
+    // Fetch both coinbases: block 1 for the pre-gate payout, block 2 for the
+    // post-gate payout (separate outpoints).
+    let mut coinbases = Vec::new();
+    for height in [1, 2] {
+        let block_hash = rpc
+            .getblockhash(height)
+            .await?
+            .expect("block exists after mining");
+        let block = rpc.get_block(&block_hash).await?;
+        let coinbase = &block["tx"][0];
+        let coinbase_txid = coinbase["txid"]
+            .as_str()
+            .expect("coinbase txid")
+            .to_string();
+        let (vout, amount_sat, script_hex) = spendable_coinbase_vout(coinbase);
+        assert_eq!(
+            script_hex,
+            p2pkh_script.bytecode().hex(),
+            "coinbase vout must pay to our P2PKH script"
+        );
+        coinbases.push((coinbase_txid, vout, amount_sat, script_hex));
+    }
+
+    let signer = InternalSigner::new(
+        SECKEY_HEX,
+        std::sync::Arc::new(JsonRpcClient::new(&rpc_url, RPC_USER, RPC_PASSWORD)),
+        FEE_SATS,
+    )?;
+
+    // ---- PRE-GATE PAYOUT: marker-less + unanchored (fork id committed) ----
+    let (txid1, vout1, amount1, script1) = coinbases.remove(0);
+    // The gate state is resolved exactly the way process_pending_payouts
+    // resolves it: from the node's MTP against the split-marker instant.
+    let data_pre_gate = batch_data(
+        txid1,
+        vout1,
+        amount1,
+        script1,
+        pool_address.as_str().to_string(),
+        POOL_CHAIN_FORK_ID,
+        chain_anchor,
+        split_marker_active,
+    );
+    let pre_gate_txid = signer
+        .sign_and_submit(&data_pre_gate)
+        .await
+        .expect("pre-gate payout (marker-less + unanchored) must be accepted");
+    println!("pre-gate payout accepted: {pre_gate_txid}");
+
+    let mempool = raw_rpc(&http, &rpc_url, "getrawmempool", json!([])).await?;
+    assert!(
+        mempool
+            .as_array()
+            .expect("mempool array")
+            .iter()
+            .any(|entry| entry.as_str() == Some(pre_gate_txid.as_str())),
+        "pre-gate payout txid not in mempool: {mempool}"
+    );
+
+    // Inspect the pre-gate tx while it is in the mempool: NO marker output,
+    // exactly [payout, fee], and the signature commits to the fork id
+    // WITHOUT the chain anchor.
+    let pre_gate_hex = raw_rpc(
+        &http,
+        &rpc_url,
+        "getrawtransaction",
+        json!([pre_gate_txid]),
+    )
+    .await?
+    .as_str()
+    .expect("raw tx hex")
+    .to_string();
+    let tx_bytes = hex::decode(&pre_gate_hex)?;
+    let mut raw_tx = bitcoinsuite_core::Bytes::from(tx_bytes);
+    let mut parsed_pre_gate =
+        UnhashedTx::deser(&mut raw_tx).expect("pre-gate payout hex should parse");
+    assert_eq!(
+        parsed_pre_gate.outputs.len(),
+        2,
+        "pre-gate payout tx must be exactly [payout, pool fee] with NO marker"
+    );
+    assert!(
+        !parsed_pre_gate
+            .outputs
+            .iter()
+            .any(is_split_marker_output),
+        "pre-gate payout must not carry a split marker output"
+    );
+    assert_eq!(
+        parsed_pre_gate.outputs[0].value,
+        amount1 - FEE_SATS,
+        "pre-gate payout output carries exactly the plan amount"
+    );
+    parsed_pre_gate.inputs[0].sign_data = Some(SignData::new(vec![
+        SignField::Value(amount1),
+        SignField::OutputScript(p2pkh_script.clone()),
+    ]));
+    let (pk_pre, sig_pre) = parsed_pre_gate.inputs[0]
+        .script
+        .parse_p2pkh_spend()
+        .expect("input script should be a P2PKH spend");
+    assert_eq!(pk_pre.as_ref(), pubkey.as_slice());
+    let sig_hash_type = SigHashType::ALL_BIP143.with_fork_value(POOL_CHAIN_FORK_ID);
+    let sig_pre_core: bitcoinsuite_core::Bytes = sig_pre[..64].to_vec().into();
+
+    // Pre-gate sighash: fork-id preimage WITHOUT the anchor verifies.
+    let mut verify_pre_gate = UnsignedTx::new(parsed_pre_gate.clone());
+    let preimage_pre_gate = verify_pre_gate
+        .input_at(0)
+        .sighash_preimage(sig_hash_type, None)
+        .expect("pre-gate BIP143 preimage should build");
+    assert_ne!(
+        &preimage_pre_gate.bytes[preimage_pre_gate.bytes.len() - 32..],
+        &chain_anchor[..],
+        "pre-gate preimage must NOT end with the chain anchor"
+    );
+    let sighash_pre_gate = bitcoinsuite_core::Sha256d::digest(preimage_pre_gate.bytes);
+    ecc.schnorr_verify(
+        &pubkey,
+        sighash_pre_gate.byte_array().clone(),
+        &sig_pre_core,
+    )
+    .expect("pre-gate signature must verify over the anchor-less fork-id sighash");
+
+    // Negative control: the same signature does NOT verify over the
+    // anchored (post-gate) preimage — no anchor was committed.
+    let mut verify_pre_anchored = UnsignedTx::new(parsed_pre_gate);
+    let preimage_pre_anchored =
+        anchored_preimage(&mut verify_pre_anchored, sig_hash_type, chain_anchor);
+    let sighash_pre_anchored = bitcoinsuite_core::Sha256d::digest(preimage_pre_anchored.bytes);
+    match ecc.schnorr_verify(&pubkey, sighash_pre_anchored.byte_array().clone(), &sig_pre_core) {
+        Err(bitcoinsuite_core::ecc::VerifySignatureError::IncorrectSignature) => {}
+        result => panic!("anchored sighash unexpectedly verified pre-gate: {result:?}"),
+    }
+
+    // Mine the pre-gate payout into a block — accepted on-chain.
+    let tip_before = raw_rpc(&http, &rpc_url, "getblockcount", json!([]))
+        .await?
+        .as_i64()
+        .unwrap();
+    raw_rpc(
+        &http,
+        &rpc_url,
+        "generatetoaddress",
+        json!([1, funding_address]),
+    )
+    .await?;
+    let tip_now = raw_rpc(&http, &rpc_url, "getblockcount", json!([]))
+        .await?
+        .as_i64()
+        .unwrap();
+    assert_eq!(tip_now, tip_before + 1);
+    let mined_hash = raw_rpc(&http, &rpc_url, "getblockhash", json!([tip_now]))
+        .await?
+        .as_str()
+        .expect("mined block hash")
+        .to_string();
+    let mined_block = raw_rpc(&http, &rpc_url, "getblock", json!([mined_hash, 2])).await?;
+    assert!(
+        mined_block["tx"]
+            .as_array()
+            .expect("mined block tx array")
+            .iter()
+            .any(|tx| tx["txid"].as_str() == Some(pre_gate_txid.as_str())),
+        "pre-gate payout tx not in mined block: {mined_block}"
+    );
+    println!("pre-gate payout confirmed in block {mined_hash} at height {tip_now}");
+
+    // ---- MINE ACROSS THE GATE (abc-mempool-coherence pattern) ----
+    // Advance the node clock past the split-marker instant and mine blocks
+    // until the 11-block MTP median crosses it.
+    raw_rpc(
+        &http,
+        &rpc_url,
+        "setmocktime",
+        json!([GATE_INSTANT + 600]),
+    )
+    .await?;
+    raw_rpc(
+        &http,
+        &rpc_url,
+        "generatetoaddress",
+        json!([GATE_CROSSING_BLOCKS, funding_address]),
+    )
+    .await?;
+
+    // POST-GATE: the production resolver now reports the rules ACTIVE while
+    // the fork-id gate is unchanged.
+    let split_marker_active = rpc.is_split_marker_active(GATE_INSTANT).await?;
+    assert!(
+        split_marker_active,
+        "after mining past the instant the node must be POST-gate"
+    );
+    let fork_id = rpc.get_chain_fork_id(0).await?;
+    assert_eq!(
+        fork_id, POOL_CHAIN_FORK_ID,
+        "fork-id gate must stay active across the split-marker gate"
+    );
+
+    // ---- POST-GATE PAYOUT: marker + anchor ----
+    let (txid2, vout2, amount2, script2) = coinbases.remove(0);
+    let data_post_gate = batch_data(
+        txid2,
+        vout2,
+        amount2,
+        script2,
+        pool_address.as_str().to_string(),
+        POOL_CHAIN_FORK_ID,
+        chain_anchor,
+        split_marker_active,
+    );
+    let post_gate_txid = signer
+        .sign_and_submit(&data_post_gate)
+        .await
+        .expect("post-gate payout (marker + anchor) must be accepted");
+    println!("post-gate payout accepted: {post_gate_txid}");
+
+    let mempool = raw_rpc(&http, &rpc_url, "getrawmempool", json!([])).await?;
+    assert!(
+        mempool
+            .as_array()
+            .expect("mempool array")
+            .iter()
+            .any(|entry| entry.as_str() == Some(post_gate_txid.as_str())),
+        "post-gate payout txid not in mempool: {mempool}"
+    );
+
+    // Inspect the post-gate tx: exactly [payout, fee, marker], marker last
+    // with -2 satoshis, and the signature commits to fork id + anchor.
+    let post_gate_hex = raw_rpc(
+        &http,
+        &rpc_url,
+        "getrawtransaction",
+        json!([post_gate_txid]),
+    )
+    .await?
+    .as_str()
+    .expect("raw tx hex")
+    .to_string();
+    let tx_bytes = hex::decode(&post_gate_hex)?;
+    let mut raw_tx = bitcoinsuite_core::Bytes::from(tx_bytes);
+    let mut parsed_post_gate =
+        UnhashedTx::deser(&mut raw_tx).expect("post-gate payout hex should parse");
+    assert_eq!(
+        parsed_post_gate.outputs.len(),
+        3,
+        "post-gate payout tx must be exactly [payout, pool fee, marker]"
+    );
+    let last_output = parsed_post_gate.outputs.last().expect("tx has outputs");
+    assert!(
+        is_split_marker_output(last_output),
+        "post-gate payout's LAST output must be the split marker"
+    );
+    assert_eq!(
+        last_output.value, SPLIT_MARKER_VALUE,
+        "split marker must carry exactly -2 satoshis"
+    );
+    assert_eq!(
+        parsed_post_gate.outputs[0].value,
+        amount2 - FEE_SATS,
+        "post-gate payout output carries exactly the plan amount"
+    );
+    parsed_post_gate.inputs[0].sign_data = Some(SignData::new(vec![
+        SignField::Value(amount2),
+        SignField::OutputScript(p2pkh_script.clone()),
+    ]));
+    let (pk_post, sig_post) = parsed_post_gate.inputs[0]
+        .script
+        .parse_p2pkh_spend()
+        .expect("input script should be a P2PKH spend");
+    assert_eq!(pk_post.as_ref(), pubkey.as_slice());
+    assert_eq!(sig_post[64], 0x41, "appended sighash byte must be 0x41");
+    let sig_post_core: bitcoinsuite_core::Bytes = sig_post[..64].to_vec().into();
+
+    let mut verify_post_gate = UnsignedTx::new(parsed_post_gate.clone());
+    let preimage_post_gate =
+        anchored_preimage(&mut verify_post_gate, sig_hash_type, chain_anchor);
+    assert_eq!(
+        &preimage_post_gate.bytes[preimage_post_gate.bytes.len() - 32..],
+        &chain_anchor[..],
+        "post-gate preimage must end with the chain anchor"
+    );
+    let sighash_post_gate = bitcoinsuite_core::Sha256d::digest(preimage_post_gate.bytes);
+    ecc.schnorr_verify(
+        &pubkey,
+        sighash_post_gate.byte_array().clone(),
+        &sig_post_core,
+    )
+    .expect("post-gate signature must verify over the fork-value + anchor sighash");
+
+    // Negative control: the same signature does NOT verify over the
+    // anchor-less (pre-gate) preimage.
+    let mut verify_post_unanchored = UnsignedTx::new(parsed_post_gate);
+    let preimage_post_unanchored = verify_post_unanchored
+        .input_at(0)
+        .sighash_preimage(sig_hash_type, None)
+        .expect("post-gate anchor-less preimage should build");
+    let sighash_post_unanchored =
+        bitcoinsuite_core::Sha256d::digest(preimage_post_unanchored.bytes);
+    match ecc.schnorr_verify(
+        &pubkey,
+        sighash_post_unanchored.byte_array().clone(),
+        &sig_post_core,
+    ) {
+        Err(bitcoinsuite_core::ecc::VerifySignatureError::IncorrectSignature) => {}
+        result => panic!("anchor-less sighash unexpectedly verified post-gate: {result:?}"),
+    }
+
+    // Mine the post-gate payout into a block — accepted on-chain.
+    let tip_before = raw_rpc(&http, &rpc_url, "getblockcount", json!([]))
+        .await?
+        .as_i64()
+        .unwrap();
+    raw_rpc(
+        &http,
+        &rpc_url,
+        "generatetoaddress",
+        json!([1, funding_address]),
+    )
+    .await?;
+    let tip_now = raw_rpc(&http, &rpc_url, "getblockcount", json!([]))
+        .await?
+        .as_i64()
+        .unwrap();
+    assert_eq!(tip_now, tip_before + 1);
+    let mined_hash = raw_rpc(&http, &rpc_url, "getblockhash", json!([tip_now]))
+        .await?
+        .as_str()
+        .expect("mined block hash")
+        .to_string();
+    let mined_block = raw_rpc(&http, &rpc_url, "getblock", json!([mined_hash, 2])).await?;
+    assert!(
+        mined_block["tx"]
+            .as_array()
+            .expect("mined block tx array")
+            .iter()
+            .any(|tx| tx["txid"].as_str() == Some(post_gate_txid.as_str())),
+        "post-gate payout tx not in mined block: {mined_block}"
+    );
+    println!("post-gate payout confirmed in block {mined_hash} at height {tip_now}");
 
     Ok(())
 }

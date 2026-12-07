@@ -25,10 +25,12 @@ use bitcoinsuite_core::{Hashed, Sha256d};
 ///   "chain_anchor_hex": "000000…27c", // ADR 004 rule 2: anchor block hash,
 ///                                     // RPC display hex — append its internal
 ///                                     // byte order to EVERY sighash preimage
+///                                     // while chain_anchor_required is true
+///   "chain_anchor_required": true,    // false pre-gate: sign WITHOUT the anchor
 ///   "outputs": [ { "payout_address": "lotus_…", "worker_id": 1,
 ///                  "amount": 30000, "dust_carried_forward": 0 }, … ],
 ///   "split_marker": {                 // ADR 004 rule 1
-///     "required": true,
+///     "required": true,               // false pre-gate: NO marker output
 ///     "position": "last",             // the marker is the LAST output,
 ///                                     // after every payout and fee output
 ///     "value_sat": -2,                // fixed; excluded from all value and
@@ -39,6 +41,15 @@ use bitcoinsuite_core::{Hashed, Sha256d};
 /// }
 /// ```
 ///
+/// The payout gates are resolved per batch by the pool and carried in the
+/// payload: `split_marker.required` / `chain_anchor_required` are true only
+/// once the batch's node MTP has reached the split-marker activation time
+/// (`pool.signing.split_marker_activation_time`). Pre-gate the produced
+/// transaction must be marker-less and unanchored (both valid while the
+/// rules are inactive); post-gate it must end with the marker and commit
+/// every preimage to the anchor. The two signals always match — both flip
+/// at the same gate.
+///
 /// ## What the external signer must produce
 ///
 /// A transaction that spends `coinbase_txid:coinbase_vout` paying each
@@ -46,12 +57,12 @@ use bitcoinsuite_core::{Hashed, Sha256d};
 /// configured, absorbs the transaction fee), ending with the split marker as
 /// described by `split_marker`. Signatures must use `SIGHASH_ALL | BIP143`
 /// with the fork value from `chain_fork_id` (`SigHashType::with_fork_value`)
-/// and commit to the chain anchor from `chain_anchor_hex` (ADR 004 rule 2:
-/// the anchor's 32 internal-order bytes are appended to every sighash
-/// preimage; `NONE`/`SIGHASH_SINGLE` are refused, rule 3). A transaction
-/// missing the marker is rejected by the network with
-/// `bad-txns-split-marker-missing`; a signature committing to the wrong
-/// fork value or anchor fails script validation.
+/// and — while `chain_anchor_required` is true — commit to the chain anchor
+/// from `chain_anchor_hex` (ADR 004 rule 2: the anchor's 32 internal-order
+/// bytes are appended to every sighash preimage; `NONE`/`SIGHASH_SINGLE` are
+/// refused, rule 3). A post-gate transaction missing the marker is rejected
+/// by the network with `bad-txns-split-marker-missing`; a signature
+/// committing to the wrong fork value or anchor fails script validation.
 ///
 /// The response must be JSON `{"txid": "…"}`.
 ///
@@ -64,11 +75,14 @@ pub struct ExternalSigner {
 }
 
 /// The `split_marker` contract object sent in every webhook payload (ADR 004,
-/// rule 1). Field names are part of the public contract — do not rename.
-fn split_marker_contract() -> serde_json::Value {
+/// rule 1). `required` mirrors the batch's split-marker gate state: true
+/// post-gate (the produced transaction MUST end with the marker), false
+/// pre-gate (the transaction must NOT carry one). Field names are part of
+/// the public contract — do not rename.
+fn split_marker_contract(required: bool) -> serde_json::Value {
     use bitcoinsuite_core::{SPLIT_MARKER_PAYLOAD_HEX, SPLIT_MARKER_SCRIPT_HEX, SPLIT_MARKER_VALUE};
     serde_json::json!({
-        "required": true,
+        "required": required,
         "position": "last",
         "value_sat": SPLIT_MARKER_VALUE,
         "script_hex": SPLIT_MARKER_SCRIPT_HEX,
@@ -125,7 +139,8 @@ impl Signer for ExternalSigner {
             "coinbase_script_pubkey_hex": data.coinbase_script_pubkey_hex,
             "chain_fork_id": data.chain_fork_id,
             "chain_anchor_hex": chain_anchor_hex,
-            "split_marker": split_marker_contract(),
+            "chain_anchor_required": data.split_marker_active,
+            "split_marker": split_marker_contract(data.split_marker_active),
             "outputs": outputs,
         });
 
@@ -201,7 +216,8 @@ mod tests {
         use bitcoinsuite_core::{LotusAddress, Net, Script, ShaRmd160};
         let hash = ShaRmd160::new([index; 20]);
         let script = Script::p2pkh(&hash);
-        let addr = LotusAddress::new("lotus", Net::Mainnet, script);
+        let addr = LotusAddress::from_script("lotus", Net::Mainnet, &script)
+            .expect("valid P2PKH test address");
         addr.as_str().to_string()
     }
 
@@ -252,6 +268,7 @@ mod tests {
                 .to_string(),
             chain_fork_id: crate::constants::CHAIN_FORK_ID,
             chain_anchor: [0x77u8; 32],
+            split_marker_active: true,
         }
     }
 
@@ -312,7 +329,16 @@ mod tests {
         );
 
         let marker = &body_json["split_marker"];
-        assert_eq!(marker["required"].as_bool(), Some(true));
+        assert_eq!(
+            marker["required"].as_bool(),
+            Some(true),
+            "post-gate batch must require the marker"
+        );
+        assert_eq!(
+            body_json["chain_anchor_required"].as_bool(),
+            Some(true),
+            "post-gate batch must require the chain anchor commitment"
+        );
         assert_eq!(
             marker["position"].as_str(),
             Some("last"),
@@ -341,6 +367,44 @@ mod tests {
         assert!(
             body.contains("30000"),
             "body should contain miner payout amounts"
+        );
+    }
+
+    /// Pre-gate batch (split-marker gate INACTIVE): the contract must tell
+    /// the operator's signer this batch needs NO marker and NO anchor
+    /// commitment — required flags flip together at the gate.
+    #[tokio::test]
+    async fn test_external_signer_pre_gate_contract_flags_false() {
+        let (url, captured) = spawn_mock_webhook(serde_json::json!({
+            "txid": "pre-gate-txid",
+        }))
+        .await;
+
+        let signer = ExternalSigner::new(url);
+        let mut data = test_signed_batch_data();
+        data.split_marker_active = false;
+        signer
+            .sign_and_submit(&data)
+            .await
+            .expect("external sign_and_submit should succeed");
+
+        let body = captured
+            .lock()
+            .unwrap()
+            .take()
+            .expect("mock webhook should have received a request");
+        let body_json: serde_json::Value =
+            serde_json::from_str(extract_json_body(&body).expect("POST body has JSON")).unwrap();
+
+        assert_eq!(
+            body_json["split_marker"]["required"].as_bool(),
+            Some(false),
+            "pre-gate batch must NOT require the split marker"
+        );
+        assert_eq!(
+            body_json["chain_anchor_required"].as_bool(),
+            Some(false),
+            "pre-gate batch must NOT require the chain anchor commitment"
         );
     }
 

@@ -74,6 +74,40 @@ pub fn default_replay_protection_activation_time(network: &str) -> i64 {
     }
 }
 
+/// Mainnet split-marker activation time: the second Kings protocol upgrade,
+/// 2026-12-21T20:50:00Z (lotusd `src/chainparams.cpp`
+/// `consensus.splitMarkerActivationTime`). This is a SECOND gate, resolved
+/// separately from [`REPLAY_PROTECTION_ACTIVATION_MAINNET`]: when the node's
+/// `getblockchaininfo.mediantime` reaches this timestamp, payout
+/// transactions must end with the split marker AND every signature preimage
+/// must commit to the chain anchor.
+pub const SPLIT_MARKER_ACTIVATION_MAINNET: i64 = 1_797_886_200;
+
+/// Testnet split-marker activation time (lotusd `src/chainparams.cpp`:
+/// `splitMarkerActivationTime` on testnet). Distinct from the testnet
+/// replay-protection time — the two gates activate independently.
+pub const SPLIT_MARKER_ACTIVATION_TESTNET: i64 = 1_796_849_400;
+
+/// Default split-marker activation time for the pool's configured network.
+/// Mirrors lotusd's chainparams: mainnet activates at
+/// [`SPLIT_MARKER_ACTIVATION_MAINNET`], testnet at
+/// [`SPLIT_MARKER_ACTIVATION_TESTNET`], and regtest uses the mainnet time
+/// (lotusd's `CRegTestParams` copies the mainnet activation; regtest runs
+/// activate early via the node's `-splitmarkeractivationtime` override).
+/// Unknown networks fall back to the mainnet value.
+///
+/// The pool's own node is the authority on when the split-marker rules are
+/// active: the activation time is only compared against the node's
+/// `mediantime`. Set `pool.signing.split_marker_activation_time` in
+/// config.toml when the node runs with a custom
+/// `-splitmarkeractivationtime`.
+pub fn default_split_marker_activation_time(network: &str) -> i64 {
+    match network {
+        "testnet" => SPLIT_MARKER_ACTIVATION_TESTNET,
+        _ => SPLIT_MARKER_ACTIVATION_MAINNET,
+    }
+}
+
 /// Mainnet chain anchor (ADR 004, rule 2), RPC display hex: the block hash
 /// of the mainnet block at lotusd's `consensus.chainAnchorHeight`
 /// (1,428,771, lotusd `src/chainparams.cpp`). Every payout signature

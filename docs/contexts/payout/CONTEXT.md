@@ -1,6 +1,6 @@
 # Payout Context
 
-**Last updated:** 2026-12-03  
+**Last updated:** 2026-12-06  
 **Related specs:** [Modular Architecture Refactor](../stratum-core/specs/modular-architecture-refactor-slices.md), [Block Maturation Check](./specs/maturation-check.md), [ADR 007: Payout Empty-Output Guard](../adrs/007-payout-empty-output-guard.md)  
 **Ubiquitous Language:** [UBIQUITOUS_LANGUAGE.md](../../UBIQUITOUS_LANGUAGE.md)
 
@@ -64,20 +64,26 @@ src/payout/
 - Dust is additive-only per address (balance never decreases except on payout).
 - Payout share snapshots capture which shares were in the window at payout time for post-hoc audit.
 - **Empty-output guard:** `build_payout_tx` refuses to sign a transaction with zero miner outputs. See [ADR 007](../adrs/007-payout-empty-output-guard.md).
+- **Pool-fee guard:** `build_payout_tx` refuses to build a payout unless a pool-fee output can be produced — `pool_fee_amount > 0` AND `pool_fee_address` configured (the Leftover output the transaction fee is deducted from). Zero-fee-configured pools fail at startup when payouts are enabled; the builder enforces the same rule per batch.
 - **Auto-rebuild:** If `process_pending_payouts` loads a pending batch with an empty `payouts` table, it automatically recalculates the PPLNS window via `rebuild_payout_plan_for_batch` and re-inserts payouts + snapshots before signing. This recovers from accidentally deleted payout records.
-- **Split marker (ADR 004, rule 1):** every payout transaction ENDS with the split marker output (value `-2` satoshis, script `76a9143cef0aa1e78a891f8aa34e08831605e085fbc67488ac`). A payout without the marker is rejected by activated nodes (`bad-txns-split-marker-missing`). The marker is excluded from every value and fee sum — miner outputs keep exactly their plan amounts.
-- **Chain anchor (ADR 004, rule 2):** every payout signature preimage ends with the chain anchor block hash (internal byte order). The anchor is configuration: `pool.signing.chain_anchor`, defaulting per network (mainnet: block 1,428,771; testnet/regtest: genesis). Signatures committing to the wrong anchor fail validation.
+- **Two payout gates, resolved independently per batch** from the same node signal (`getblockchaininfo.mediantime`):
+  1. **Chain fork id gate** — signatures commit to `CHAIN_FORK_ID` (`0x4c4f54`) once MTP reaches `pool.signing.replay_protection_activation_time`, fork value 0 before it.
+  2. **Split-marker gate** — once MTP reaches `pool.signing.split_marker_activation_time` (per-network default mirroring lotusd chainparams; env `POOL_SIGNING_SPLIT_MARKER_ACTIVATION_TIME` > config > default; a non-numeric env value fails the startup), payouts END with the split marker and every signature preimage commits to the chain anchor. Before it, payouts are signed marker-less and unanchored (both valid pre-gate). Gate state is resolved per batch (`JsonRpcClient::is_split_marker_active`); resolution failure skips the batch (fail closed, retried).
+- **Split marker (rule 1):** post-gate, every payout transaction ENDS with the split marker output (value `-2` satoshis, script `76a9143cef0aa1e78a891f8aa34e08831605e085fbc67488ac`). A post-gate payout without the marker is rejected by the node (`bad-txns-split-marker-missing`). The marker is excluded from every value and fee sum — miner outputs keep exactly their plan amounts.
+- **Chain anchor (rule 2):** post-gate, every payout signature preimage ends with the chain anchor block hash (internal byte order). The anchor is configuration: `pool.signing.chain_anchor` (env `POOL_SIGNING_CHAIN_ANCHOR` > config > per-network default: mainnet: block 1,428,771; testnet/regtest: genesis). Signatures committing to the wrong anchor fail validation.
 - **Chain fork id:** payout signatures use `SIGHASH_ALL | BIP143` with the fork value resolved from the node's mediantime (`CHAIN_FORK_ID` = `0x4c4f54` at/after the replay-protection activation, 0 before).
+- **Config precedence:** for every overridable signing value, environment variable > config.toml > built-in per-network default. Applies to `POOL_SIGNING_CHAIN_ANCHOR` and `POOL_SIGNING_SPLIT_MARKER_ACTIVATION_TIME` (documented in `config.example.toml`).
 
 ### External signer webhook contract
 
-`ExternalSigner` POSTs the payout plan as JSON to `pool.signing.webhook_url` and expects `{"txid": "…"}` back. The operator's signer must produce a transaction the activated network accepts. The request payload (full shape documented on `src/payout/signer/external.rs`) carries, besides the plan and coinbase UTXO data:
+`ExternalSigner` POSTs the payout plan as JSON to `pool.signing.webhook_url` and expects `{"txid": "…"}` back. The operator's signer must produce a transaction the network accepts for the batch's gate state. The request payload (full shape documented on `src/payout/signer/external.rs`) carries, besides the plan and coinbase UTXO data:
 
 - `chain_fork_id` — the fork value to commit signatures to (`SigHashType::with_fork_value`).
-- `chain_anchor_hex` — the anchor block hash in RPC display hex; its 32 internal-order bytes are appended to EVERY sighash preimage (ADR 004 rule 2; NONE/SINGLE refused, rule 3).
-- `split_marker` — the ADR 004 rule 1 spec: `{required: true, position: "last", value_sat: -2, script_hex, payload_hex}`. The marker is appended AFTER every payout and fee output, carries exactly `-2` satoshis, and is excluded from value and fee sums.
+- `chain_anchor_hex` — the anchor block hash in RPC display hex; its 32 internal-order bytes are appended to EVERY sighash preimage while the split-marker rules are active (rule 2; NONE/SINGLE refused, rule 3).
+- `chain_anchor_required` — whether this batch is past the split-marker gate: `true` post-gate (commit the anchor), `false` pre-gate (sign WITHOUT the anchor).
+- `split_marker` — the rule 1 spec: `{required, position: "last", value_sat: -2, script_hex, payload_hex}`. `required` mirrors the same gate: post-gate the marker is appended AFTER every payout and fee output, carries exactly `-2` satoshis, and is excluded from value and fee sums; pre-gate the transaction must NOT carry one.
 
-The produced transaction must spend `coinbase_txid:coinbase_vout`, pay each `outputs` entry its exact `amount`, end with the marker, and carry signatures committed to the fork value and the anchor. A transaction missing the marker is rejected `bad-txns-split-marker-missing`.
+The produced transaction must spend `coinbase_txid:coinbase_vout` and pay each `outputs` entry its exact `amount`. Post-gate it must additionally end with the marker and carry signatures committed to the fork value and the anchor; a post-gate transaction missing the marker is rejected `bad-txns-split-marker-missing`. Pre-gate it must be marker-less and unanchored (both valid while the rules are inactive).
 
 ### Known Limitations
 
@@ -109,7 +115,7 @@ Payout automation is event-driven, replacing the old timer-based scheduler:
 7. Calls the configured `Signer` impl.
 8. On success: marks batch `submitted` with txid. `found_block.status` stays `matured` (no longer prematurely transitioned to `paid`).
 9. If the `payouts` table has no rows for this batch (e.g., accidentally deleted), calls `rebuild_payout_plan_for_batch` to recalculate the PPLNS window from scratch and re-insert payouts + snapshots + dust balances atomically. If rebuild fails (no share_outcome, empty PPLNS window, rebuild produces empty outputs), the batch is skipped with a warning.
-10. Reconstructs `SignedBatchData` from DB data (or rebuilt outputs).
+10. Reconstructs `SignedBatchData` from DB data (or rebuilt outputs), resolving both payout gates per batch from the node's mediantime: the chain fork id against `pool.signing.replay_protection_activation_time` and the `split_marker_active` flag against `pool.signing.split_marker_activation_time`. Either resolution failure skips the batch (fail closed, retried on the next event).
 11. Calls the configured `Signer` impl.
 12. The `InternalSigner::build_payout_tx` guards against empty `plan.outputs` — if zero miner outputs somehow reach this point, signing fails with a descriptive error.
 13. On success: marks batch `submitted` with txid.
