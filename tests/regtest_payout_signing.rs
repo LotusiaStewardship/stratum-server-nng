@@ -49,7 +49,8 @@
 //! ```
 //!
 //! Env overrides:
-//! - `LOTUSD_BIN`: lotusd binary (default: the DEV-456 ADR 004 build
+//! - `LOTUSD_BIN`: lotusd binary (required; the tests skip with a message
+//!   when unset — e.g. the DEV-456 ADR 004 build
 //!   `/home/matthew/Documents/Code/lotusia/lotusd-dev-456/build-gcc14/src/lotusd`)
 //! - `DEV343_RPC_PORT`: RPC port base (default: 38400 + pid % 2000)
 
@@ -82,9 +83,6 @@ const SECKEY_HEX: &str = "010101010101010101010101010101010101010101010101010101
 /// builder's fee math (tx fee at 1000 sat/kB is the tx size in bytes, well
 /// under this amount).
 const FEE_SATS: i64 = 2_000;
-/// The ADR 004 lotusd build (split marker + chain anchor rules).
-const DEFAULT_LOTUSD_BIN: &str =
-    "/home/matthew/Documents/Code/lotusia/lotusd-dev-456/build-gcc14/src/lotusd";
 
 /// Thin wrapper over the bitcoinsuite-core anchored signing entry point
 /// (renamed upstream to `sign_with_chain_anchor` — DEV-462 coordination).
@@ -113,23 +111,22 @@ fn anchored_preimage(
         .expect("anchored BIP143 preimage should build")
 }
 
-/// Locate the lotusd binary: `LOTUSD_BIN`, then the DEV-456 ADR 004 build,
-/// then the sibling checkout (tests run with cwd = crate root).
-fn lotusd_bin() -> String {
-    if let Ok(path) = std::env::var("LOTUSD_BIN") {
-        return path;
-    }
-    for candidate in [
-        DEFAULT_LOTUSD_BIN,
-        "../lotusd/build-gcc14/src/lotusd",
-        "../lotusd/build-clang/src/lotusd",
-        "../../lotusd/build-clang/src/lotusd",
-    ] {
-        if std::path::Path::new(candidate).exists() {
-            return candidate.to_string();
+/// Locate the lotusd binary from the environment. Returns `None` (after
+/// printing a skip message) when `LOTUSD_BIN` is unset; no default path is
+/// embedded, so the tests stay machine-agnostic. The binary should be an
+/// ADR 004 build (split marker + chain anchor rules), e.g.
+/// `build-gcc14/src/lotusd` inside a lotusd checkout.
+fn lotusd_bin() -> Option<String> {
+    match std::env::var("LOTUSD_BIN") {
+        Ok(path) => Some(path),
+        Err(_) => {
+            eprintln!(
+                "skipping: set LOTUSD_BIN to an ADR 004 lotusd binary \
+                 (e.g. <lotusd checkout>/build-gcc14/src/lotusd)"
+            );
+            None
         }
     }
-    panic!("lotusd not found; set LOTUSD_BIN or build the sibling ../lotusd checkout");
 }
 
 /// Kills the node and removes the temp datadir even when assertions fail.
@@ -359,7 +356,9 @@ fn build_unmarked_spend(
 #[tokio::test]
 #[ignore]
 async fn regtest_payout_signing_acceptance() -> Result<(), Box<dyn std::error::Error>> {
-    let lotusd_bin = lotusd_bin();
+    let Some(lotusd_bin) = lotusd_bin() else {
+        return Ok(());
+    };
     let mut rpc_port: u16 = std::env::var("DEV343_RPC_PORT")
         .ok()
         .and_then(|port| port.parse().ok())
@@ -841,7 +840,9 @@ const GATE_CROSSING_BLOCKS: usize = 8;
 #[tokio::test]
 #[ignore]
 async fn regtest_split_marker_gate_both_sides() -> Result<(), Box<dyn std::error::Error>> {
-    let lotusd_bin = lotusd_bin();
+    let Some(lotusd_bin) = lotusd_bin() else {
+        return Ok(());
+    };
     let mut rpc_port: u16 = std::env::var("DEV343_RPC_PORT")
         .ok()
         .and_then(|port| port.parse().ok())
