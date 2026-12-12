@@ -12,26 +12,21 @@ async-trait = "0.1"
 askama = "0.12"
 askama_axum = "0.4"
 axum = { version = "0.7", features = ["macros", "ws"] }
-# PRE-RELEASE LOCAL OVERRIDE (DEV-462): the bitcoinsuite crates below point
-# at the local split-marker/chain-anchor pre-release worktree
-# (`/home/matthew/Documents/Code/lotusia/bitcoinsuite-dev-458`, head `00788ca`)
-# whose `bitcoinsuite-core` is 0.3.0 — split marker (rule 1) and
-# chain anchor (rule 2) support. They must all resolve to the SAME
-# tree: each sibling crate depends on `bitcoinsuite-core` by relative path,
-# so pointing only the direct dependency at 0.3.0 would put two
-# incompatible copies of `bitcoinsuite-core` (0.2.0 + 0.3.0) in the build
-# graph and break types shared across the `bitcoinsuite-bitcoind-nng`
-# boundary. When bitcoinsuite-core 0.3.0 publishes, re-point these deps at
-# the published versions (or the main bitcoinsuite checkout) and drop the
-# `[patch.crates-io]` section at the bottom of this file.
-bitcoinsuite-bitcoind = { path = "/home/matthew/Documents/Code/lotusia/bitcoinsuite-dev-458/bitcoinsuite-bitcoind" }
-bitcoinsuite-bitcoind-nng = { path = "/home/matthew/Documents/Code/lotusia/bitcoinsuite-dev-458/bitcoinsuite-bitcoind-nng" }
-bitcoinsuite-bitcoind-stratum = { path = "/home/matthew/Documents/Code/lotusia/bitcoinsuite-dev-458/bitcoinsuite-bitcoind-stratum" }
-# Version requirement (not a path): the crates.io 0.3.0 release satisfies it
-# once published; until then the `[patch.crates-io]` override below
-# redirects it to the local pre-release checkout.
-bitcoinsuite-core = "0.3"
-bitcoinsuite-ecc-secp256k1 = { path = "/home/matthew/Documents/Code/lotusia/bitcoinsuite-dev-458/bitcoinsuite-ecc-secp256k1" }
+# SIBLING-CHECKOUT DEPENDENCY: bitcoinsuite is never published to
+# crates.io. It is consumed as a sibling checkout of this repo: the
+# repository root sits beside a `bitcoinsuite` checkout, and every
+# bitcoinsuite dependency below resolves to `../bitcoinsuite/<crate>`
+# relative to this repo root. All bitcoinsuite deps must resolve to the
+# SAME checkout (the one-tree rule): each sibling crate depends on
+# `bitcoinsuite-core` by relative path within that tree, so pointing only
+# some deps at a different copy would put two incompatible copies of
+# `bitcoinsuite-core` in the build graph and break types shared across the
+# `bitcoinsuite-bitcoind-nng` boundary.
+bitcoinsuite-bitcoind = { path = "../bitcoinsuite/bitcoinsuite-bitcoind" }
+bitcoinsuite-bitcoind-nng = { path = "../bitcoinsuite/bitcoinsuite-bitcoind-nng" }
+bitcoinsuite-bitcoind-stratum = { path = "../bitcoinsuite/bitcoinsuite-bitcoind-stratum" }
+bitcoinsuite-core = { path = "../bitcoinsuite/bitcoinsuite-core" }
+bitcoinsuite-ecc-secp256k1 = { path = "../bitcoinsuite/bitcoinsuite-ecc-secp256k1" }
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
 dashmap = "6.1"
@@ -59,10 +54,8 @@ url = "2"
 [dev-dependencies]
 tempfile = "3"
 
-# PRE-RELEASE LOCAL OVERRIDE (DEV-462): `bitcoinsuite-core` 0.3.0 (split
-# marker + chain anchor) is NOT published to crates.io yet. This patch
-# redirects the `bitcoinsuite-core = "0.3"` dependency above to the local
-# pre-release checkout. REMOVE this entire section as soon as 0.3.0 is
-# published — after that the version requirement resolves from crates.io.
-[patch.crates-io]
-bitcoinsuite-core = { path = "/home/matthew/Documents/Code/lotusia/bitcoinsuite-dev-458/bitcoinsuite-core" }
+# NOTE: there is deliberately no `[patch.crates-io]` section in this
+# manifest, and there never will be for bitcoinsuite: it is not published
+# to crates.io, so there is nothing to patch. Every bitcoinsuite
+# dependency above is a path dependency into the sibling checkout, and all
+# of them must resolve to that same checkout (the one-tree rule).
