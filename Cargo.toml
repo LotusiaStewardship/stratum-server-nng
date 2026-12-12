@@ -12,6 +12,16 @@ async-trait = "0.1"
 askama = "0.12"
 askama_axum = "0.4"
 axum = { version = "0.7", features = ["macros", "ws"] }
+# SIBLING-CHECKOUT DEPENDENCY: bitcoinsuite is never published to
+# crates.io. It is consumed as a sibling checkout of this repo: the
+# repository root sits beside a `bitcoinsuite` checkout, and every
+# bitcoinsuite dependency below resolves to `../bitcoinsuite/<crate>`
+# relative to this repo root. All bitcoinsuite deps must resolve to the
+# SAME checkout (the one-tree rule): each sibling crate depends on
+# `bitcoinsuite-core` by relative path within that tree, so pointing only
+# some deps at a different copy would put two incompatible copies of
+# `bitcoinsuite-core` in the build graph and break types shared across the
+# `bitcoinsuite-bitcoind-nng` boundary.
 bitcoinsuite-bitcoind = { path = "../bitcoinsuite/bitcoinsuite-bitcoind" }
 bitcoinsuite-bitcoind-nng = { path = "../bitcoinsuite/bitcoinsuite-bitcoind-nng" }
 bitcoinsuite-bitcoind-stratum = { path = "../bitcoinsuite/bitcoinsuite-bitcoind-stratum" }
@@ -43,3 +53,9 @@ url = "2"
 
 [dev-dependencies]
 tempfile = "3"
+
+# NOTE: there is deliberately no `[patch.crates-io]` section in this
+# manifest, and there never will be for bitcoinsuite: it is not published
+# to crates.io, so there is nothing to patch. Every bitcoinsuite
+# dependency above is a path dependency into the sibling checkout, and all
+# of them must resolve to that same checkout (the one-tree rule).

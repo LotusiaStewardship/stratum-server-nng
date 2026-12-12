@@ -204,6 +204,32 @@ pub struct SigningSettings {
     /// override is used.
     #[serde(default)]
     pub replay_protection_activation_time: Option<i64>,
+    /// Chain anchor (ADR 004, rule 2): the block hash appended to every
+    /// payout signature preimage while the split-marker rules are active, as
+    /// 64-char RPC display hex.
+    ///
+    /// Default: None — resolved from the pool's network via
+    /// [`crate::constants::default_chain_anchor_hex`] (mainnet anchors at
+    /// block 1,428,771; testnet and regtest anchor at their genesis blocks).
+    /// Set this ONLY when the pool's node anchors at a different block (e.g.
+    /// a custom `-chainanchorheight` or a private chain) — a payout
+    /// signature committing to the wrong anchor is rejected by every node
+    /// with the split-marker rules active.
+    #[serde(default)]
+    pub chain_anchor: Option<String>,
+    /// Split-marker activation time override (Unix seconds). This is the
+    /// second payout gate, separate from the replay-protection gate: once
+    /// the node's `getblockchaininfo.mediantime` reaches this timestamp the
+    /// signer attaches the split marker and commits every signature preimage
+    /// to the chain anchor; before it, payouts are signed marker-less and
+    /// unanchored (both valid pre-gate).
+    ///
+    /// Default: None — resolved from the pool's network via
+    /// [`crate::constants::default_split_marker_activation_time`]. Must
+    /// match the node's `-splitmarkeractivationtime` when that override is
+    /// used.
+    #[serde(default)]
+    pub split_marker_activation_time: Option<i64>,
 }
 
 impl Default for SigningSettings {
@@ -214,6 +240,8 @@ impl Default for SigningSettings {
             webhook_url: None,
             tx_fee_per_kb: default_tx_fee_per_kb(),
             replay_protection_activation_time: None,
+            chain_anchor: None,
+            split_marker_activation_time: None,
         }
     }
 }
@@ -486,6 +514,24 @@ impl Config {
         if let Ok(key) = std::env::var("POOL_SIGNING_PRIVATE_KEY") {
             cfg.pool.signing.private_key = Some(key);
         }
+        if let Ok(anchor) = std::env::var("POOL_SIGNING_CHAIN_ANCHOR") {
+            cfg.pool.signing.chain_anchor = Some(anchor);
+        }
+
+        // Split-marker activation override. Fail fast on a bad value the way
+        // the chain-anchor override does at startup: a misparsed gate time
+        // would silently flip the pool to the wrong side of the split-marker
+        // activation, producing payouts the network rejects (or replayable
+        // marker-less ones after it).
+        if let Ok(val) = std::env::var("POOL_SIGNING_SPLIT_MARKER_ACTIVATION_TIME") {
+            let parsed = val.trim().parse::<i64>().map_err(|_| {
+                anyhow!(
+                    "invalid POOL_SIGNING_SPLIT_MARKER_ACTIVATION_TIME '{val}': \
+                     must be a Unix timestamp in whole seconds (e.g. 1797886200)"
+                )
+            })?;
+            cfg.pool.signing.split_marker_activation_time = Some(parsed);
+        }
 
         if let Ok(val) = std::env::var("DEBUG") {
             if val == "true" || val == "1" || val == "yes" {
@@ -711,6 +757,214 @@ mod tests {
     // -------------------------------------------------------------------------
     // Pool / MiningIdentity tests
     // -------------------------------------------------------------------------
+
+    /// POOL_SIGNING_CHAIN_ANCHOR overrides the `[pool.signing]` chain_anchor
+    /// value from config.toml — documents the current env > config precedence
+    /// operators rely on to repoint a running pool's payout anchor without a
+    /// config edit.
+    #[test]
+    fn test_pool_signing_chain_anchor_env_overrides_toml() {
+        let dir = TempDir::new().unwrap();
+        let toml_anchor = "00000000004111e12901565a58cf742179df60679dba1c47696ba0cff0f6927c";
+        let env_anchor = "00000000080a6c9633aae9d24b9acda10d7e6b028e7aa714069798d18ca7bad1";
+        let config_path = create_test_config(
+            &dir,
+            r#"
+            stratum_bind = "0.0.0.0:3334"
+            api_bind = "127.0.0.1:18080"
+            nng_rpc_url = "ipc:///tmp/lotusd.rpc"
+            sqlite_path = "./test.db"
+            network = "regtest"
+
+            [pool.signing]
+            chain_anchor = "00000000004111e12901565a58cf742179df60679dba1c47696ba0cff0f6927c"
+        "#,
+        );
+
+        // Save any pre-existing env values, set the overrides, load, then
+        // restore before asserting so the process env is clean again.
+        let saved_config_path = std::env::var("CONFIG_PATH").ok();
+        let saved_anchor = std::env::var("POOL_SIGNING_CHAIN_ANCHOR").ok();
+        std::env::set_var("CONFIG_PATH", &config_path);
+        std::env::set_var("POOL_SIGNING_CHAIN_ANCHOR", env_anchor);
+        let cfg = Config::load().expect("config load with env overrides should succeed");
+        match saved_config_path {
+            Some(v) => std::env::set_var("CONFIG_PATH", v),
+            None => std::env::remove_var("CONFIG_PATH"),
+        }
+        match saved_anchor {
+            Some(v) => std::env::set_var("POOL_SIGNING_CHAIN_ANCHOR", v),
+            None => std::env::remove_var("POOL_SIGNING_CHAIN_ANCHOR"),
+        }
+
+        assert_eq!(
+            cfg.pool.signing.chain_anchor.as_deref(),
+            Some(env_anchor),
+            "POOL_SIGNING_CHAIN_ANCHOR must override the TOML chain_anchor"
+        );
+        assert_ne!(
+            cfg.pool.signing.chain_anchor.as_deref(),
+            Some(toml_anchor),
+            "the TOML value must NOT win when the env var is set"
+        );
+    }
+
+    /// Serializes tests that mutate POOL_SIGNING_SPLIT_MARKER_ACTIVATION_TIME:
+    /// env vars are process-global and cargo runs tests in parallel threads.
+    static SPLIT_MARKER_ENV_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+    /// POOL_SIGNING_SPLIT_MARKER_ACTIVATION_TIME overrides the
+    /// `[pool.signing]` split_marker_activation_time value from config.toml
+    /// — documents the env > config precedence (same rule as
+    /// POOL_SIGNING_CHAIN_ANCHOR).
+    #[test]
+    fn test_pool_signing_split_marker_env_overrides_toml() {
+        let _env_guard = SPLIT_MARKER_ENV_LOCK.lock();
+        let dir = TempDir::new().unwrap();
+        let config_path = create_test_config(
+            &dir,
+            r#"
+            stratum_bind = "0.0.0.0:3334"
+            api_bind = "127.0.0.1:18080"
+            nng_rpc_url = "ipc:///tmp/lotusd.rpc"
+            sqlite_path = "./test.db"
+            network = "regtest"
+
+            [pool.signing]
+            split_marker_activation_time = 1797886200
+        "#,
+        );
+
+        let saved_config_path = std::env::var("CONFIG_PATH").ok();
+        let saved_env = std::env::var("POOL_SIGNING_SPLIT_MARKER_ACTIVATION_TIME").ok();
+        std::env::set_var("CONFIG_PATH", &config_path);
+        std::env::set_var("POOL_SIGNING_SPLIT_MARKER_ACTIVATION_TIME", "1796849400");
+        let cfg = Config::load().expect("config load with env overrides should succeed");
+        match saved_config_path {
+            Some(v) => std::env::set_var("CONFIG_PATH", v),
+            None => std::env::remove_var("CONFIG_PATH"),
+        }
+        match saved_env {
+            Some(v) => std::env::set_var("POOL_SIGNING_SPLIT_MARKER_ACTIVATION_TIME", v),
+            None => std::env::remove_var("POOL_SIGNING_SPLIT_MARKER_ACTIVATION_TIME"),
+        }
+
+        assert_eq!(
+            cfg.pool.signing.split_marker_activation_time,
+            Some(1_796_849_400),
+            "POOL_SIGNING_SPLIT_MARKER_ACTIVATION_TIME must override the TOML value"
+        );
+    }
+
+    /// A non-numeric POOL_SIGNING_SPLIT_MARKER_ACTIVATION_TIME fails the
+    /// startup load instead of silently leaving the pool on the wrong side
+    /// of the split-marker gate.
+    #[test]
+    fn test_pool_signing_split_marker_env_bad_value_fails_fast() {
+        let _env_guard = SPLIT_MARKER_ENV_LOCK.lock();
+        let dir = TempDir::new().unwrap();
+        let config_path = create_test_config(
+            &dir,
+            r#"
+            stratum_bind = "0.0.0.0:3334"
+            api_bind = "127.0.0.1:18080"
+            nng_rpc_url = "ipc:///tmp/lotusd.rpc"
+            sqlite_path = "./test.db"
+            network = "regtest"
+        "#,
+        );
+
+        let saved_config_path = std::env::var("CONFIG_PATH").ok();
+        let saved_env = std::env::var("POOL_SIGNING_SPLIT_MARKER_ACTIVATION_TIME").ok();
+        std::env::set_var("CONFIG_PATH", &config_path);
+        std::env::set_var("POOL_SIGNING_SPLIT_MARKER_ACTIVATION_TIME", "soon");
+        let result = Config::load();
+        match saved_config_path {
+            Some(v) => std::env::set_var("CONFIG_PATH", v),
+            None => std::env::remove_var("CONFIG_PATH"),
+        }
+        match saved_env {
+            Some(v) => std::env::set_var("POOL_SIGNING_SPLIT_MARKER_ACTIVATION_TIME", v),
+            None => std::env::remove_var("POOL_SIGNING_SPLIT_MARKER_ACTIVATION_TIME"),
+        }
+
+        let err = result.expect_err("bad split-marker env value must fail the load");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("POOL_SIGNING_SPLIT_MARKER_ACTIVATION_TIME"),
+            "error must name the env var, got: {msg}"
+        );
+        assert!(
+            msg.contains("Unix timestamp"),
+            "error must say what the value should be, got: {msg}"
+        );
+    }
+
+    /// split_marker_activation_time parses from [pool.signing] and defaults
+    /// to None (the per-network default applies at resolution time).
+    #[test]
+    fn test_pool_signing_split_marker_deserializes() {
+        let toml_str = r#"
+            stratum_bind = "0.0.0.0:3334"
+            api_bind = "127.0.0.1:18080"
+            nng_rpc_url = "ipc:///tmp/lotusd.rpc"
+            sqlite_path = "./test.db"
+        "#;
+        let cfg: Config = toml::from_str(toml_str).unwrap();
+        assert!(
+            cfg.pool.signing.split_marker_activation_time.is_none(),
+            "split_marker_activation_time should default to None (network default applies)"
+        );
+
+        let toml_str = r#"
+            stratum_bind = "0.0.0.0:3334"
+            api_bind = "127.0.0.1:18080"
+            nng_rpc_url = "ipc:///tmp/lotusd.rpc"
+            sqlite_path = "./test.db"
+
+            [pool.signing]
+            split_marker_activation_time = 1796849400
+        "#;
+        let cfg: Config = toml::from_str(toml_str).unwrap();
+        assert_eq!(
+            cfg.pool.signing.split_marker_activation_time,
+            Some(1_796_849_400),
+            "split_marker_activation_time override must parse from [pool.signing]"
+        );
+    }
+
+    #[test]
+    fn test_pool_signing_chain_anchor_deserializes() {
+        // Default: no chain anchor — the network default applies.
+        let toml_str = r#"
+            stratum_bind = "0.0.0.0:3334"
+            api_bind = "127.0.0.1:18080"
+            nng_rpc_url = "ipc:///tmp/lotusd.rpc"
+            sqlite_path = "./test.db"
+        "#;
+        let cfg: Config = toml::from_str(toml_str).unwrap();
+        assert!(
+            cfg.pool.signing.chain_anchor.is_none(),
+            "chain_anchor should default to None (network default applies)"
+        );
+
+        // Explicit override parses.
+        let toml_str = r#"
+            stratum_bind = "0.0.0.0:3334"
+            api_bind = "127.0.0.1:18080"
+            nng_rpc_url = "ipc:///tmp/lotusd.rpc"
+            sqlite_path = "./test.db"
+
+            [pool.signing]
+            chain_anchor = "106050de32db2a668422cc34aa0f96d739d4189b8e5d6e763deeca527bba9c9f"
+        "#;
+        let cfg: Config = toml::from_str(toml_str).unwrap();
+        assert_eq!(
+            cfg.pool.signing.chain_anchor.as_deref(),
+            Some("106050de32db2a668422cc34aa0f96d739d4189b8e5d6e763deeca527bba9c9f"),
+            "chain_anchor override must parse from [pool.signing]"
+        );
+    }
 
     #[test]
     fn test_pool_mining_identity_deserializes() {

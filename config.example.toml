@@ -21,7 +21,16 @@
 #   POOL_PPLNS_MIN_PAYOUT_SAT → pool.pplns.min_payout_sat
 #   POOL_SIGNING_MODE         → pool.signing.mode
 #   POOL_SIGNING_PRIVATE_KEY  → pool.signing.private_key
+#   POOL_SIGNING_CHAIN_ANCHOR → pool.signing.chain_anchor
+#   POOL_SIGNING_SPLIT_MARKER_ACTIVATION_TIME → pool.signing.split_marker_activation_time
 #   DEBUG                     → debug ("true"/"1"/"yes")
+#
+# Precedence for every setting above: environment variable > config.toml >
+# built-in per-network default. An env var set to an invalid value fails the
+# startup (nothing is silently ignored) — for POOL_SIGNING_CHAIN_ANCHOR a
+# value that is not 64-char hex fails when the anchor is resolved, and for
+# POOL_SIGNING_SPLIT_MARKER_ACTIVATION_TIME a value that is not a whole
+# number of Unix seconds fails immediately at load.
 
 # === Server ===
 
@@ -113,12 +122,18 @@ rpc_pass = "lotus"
 # enabled = true
 
 # Fee rate in basis points (100 = 1.00%). Default: 100 (1%)
+# REQUIRED for payouts: must be greater than 0 — the pool refuses to build
+# a payout transaction without a pool-fee output.
 # fee_bps = 100
 
 # Lotus address for fee collection.
+# REQUIRED for payouts: without it there is no pool-fee output to collect
+# the fee (and to absorb the transaction fee).
 # fee_address = "lotus_..."
 
 # Raw hex-encoded output script (alternative to fee_address).
+# NOTE: parsed but not yet wired into the payout path — the payout builder
+# currently only consumes fee_address.
 # fee_script_hex = "76a914..."
 
 # === Pool → PPLNS ===
@@ -168,6 +183,8 @@ rpc_pass = "lotus"
 # Replay-protection activation time (Unix seconds). Once the node's
 # getblockchaininfo.mediantime reaches this timestamp, payout signatures commit
 # to the chain fork id (0x4c4f54); before it they sign at fork value 0.
+# Precedence: config.toml > built-in per-network default (no env var exists
+# for this value).
 # Default: derived from the network (mainnet: 1797886200, the second Kings
 # upgrade 2026-12-21T20:50:00Z; testnet: 1796071800, 21 days earlier; regtest:
 # the mainnet time). Set this ONLY when the node runs with a custom
@@ -175,6 +192,37 @@ rpc_pass = "lotus"
 # or payouts are either rejected (signed fork 0 too late) or skipped by the
 # pool's stale-node guard (signed fork id too early).
 # replay_protection_activation_time = 1797886200
+
+# Chain anchor: the block hash appended to every payout signature preimage
+# while the split-marker rules are active, as 64-char RPC display hex. Every
+# payout transaction also ENDS with the split marker output (-2 satoshis) —
+# the pool appends it automatically; only the anchor is configurable here.
+# Precedence: env (POOL_SIGNING_CHAIN_ANCHOR) > config.toml >
+# built-in per-network default.
+# Default: derived from the network (mainnet: block 1,428,771,
+# 00000000004111e12901565a58cf742179df60679dba1c47696ba0cff0f6927c;
+# testnet and regtest: the network's genesis block). Set this ONLY when the
+# pool's node anchors at a different block — a payout signature committing
+# to the wrong anchor is rejected by every node with the rules active.
+# chain_anchor = "106050de32db2a668422cc34aa0f96d739d4189b8e5d6e763deeca527bba9c9f"
+
+# Split-marker activation time (Unix seconds) — the SECOND payout gate,
+# resolved separately from the replay-protection gate above. Both gates read
+# the same node signal (getblockchaininfo.mediantime) but compare against
+# different instants:
+#   - BEFORE this timestamp: payouts are signed marker-less and unanchored
+#     (valid while the split-marker rules are inactive).
+#   - AT/AFTER it: payout transactions END with the split marker output and
+#     every signature preimage commits to the chain anchor.
+# Precedence: env (POOL_SIGNING_SPLIT_MARKER_ACTIVATION_TIME) > config.toml >
+# built-in per-network default. An env value that is not a whole number of
+# Unix seconds fails the startup.
+# Default: derived from the network (mainnet: 1797886200, the second Kings
+# upgrade 2026-12-21T20:50:00Z; testnet: 1796849400; regtest: the mainnet
+# time). Set this ONLY when the node runs with a custom
+# -splitmarkeractivationtime override — it must match that value exactly, or
+# payouts are signed on the wrong side of the gate and rejected by the node.
+# split_marker_activation_time = 1797886200
 
 # === Debug ===
 

@@ -73,3 +73,71 @@ pub fn default_replay_protection_activation_time(network: &str) -> i64 {
         _ => REPLAY_PROTECTION_ACTIVATION_MAINNET,
     }
 }
+
+/// Mainnet split-marker activation time: the second Kings protocol upgrade,
+/// 2026-12-21T20:50:00Z (lotusd `src/chainparams.cpp`
+/// `consensus.splitMarkerActivationTime`). This is a SECOND gate, resolved
+/// separately from [`REPLAY_PROTECTION_ACTIVATION_MAINNET`]: when the node's
+/// `getblockchaininfo.mediantime` reaches this timestamp, payout
+/// transactions must end with the split marker AND every signature preimage
+/// must commit to the chain anchor.
+pub const SPLIT_MARKER_ACTIVATION_MAINNET: i64 = 1_797_886_200;
+
+/// Testnet split-marker activation time (lotusd `src/chainparams.cpp`:
+/// `splitMarkerActivationTime` on testnet). Distinct from the testnet
+/// replay-protection time — the two gates activate independently.
+pub const SPLIT_MARKER_ACTIVATION_TESTNET: i64 = 1_796_849_400;
+
+/// Default split-marker activation time for the pool's configured network.
+/// Mirrors lotusd's chainparams: mainnet activates at
+/// [`SPLIT_MARKER_ACTIVATION_MAINNET`], testnet at
+/// [`SPLIT_MARKER_ACTIVATION_TESTNET`], and regtest uses the mainnet time
+/// (lotusd's `CRegTestParams` copies the mainnet activation; regtest runs
+/// activate early via the node's `-splitmarkeractivationtime` override).
+/// Unknown networks fall back to the mainnet value.
+///
+/// The pool's own node is the authority on when the split-marker rules are
+/// active: the activation time is only compared against the node's
+/// `mediantime`. Set `pool.signing.split_marker_activation_time` in
+/// config.toml when the node runs with a custom
+/// `-splitmarkeractivationtime`.
+pub fn default_split_marker_activation_time(network: &str) -> i64 {
+    match network {
+        "testnet" => SPLIT_MARKER_ACTIVATION_TESTNET,
+        _ => SPLIT_MARKER_ACTIVATION_MAINNET,
+    }
+}
+
+/// Mainnet chain anchor (ADR 004, rule 2), RPC display hex: the block hash
+/// of the mainnet block at lotusd's `consensus.chainAnchorHeight`
+/// (1,428,771, lotusd `src/chainparams.cpp`). Every payout signature
+/// preimage ends with this block hash in internal byte order while the
+/// split-marker rules are active.
+pub const CHAIN_ANCHOR_HEX_MAINNET: &str =
+    "00000000004111e12901565a58cf742179df60679dba1c47696ba0cff0f6927c";
+
+/// Testnet chain anchor (ADR 004, rule 2), RPC display hex: height 1,428,771
+/// does not exist on testnet, so the anchor is testnet's genesis block
+/// (lotusd `src/chainparams.cpp`, `chainAnchorHeight = 0` + genesis assert).
+pub const CHAIN_ANCHOR_HEX_TESTNET: &str =
+    "00000000080a6c9633aae9d24b9acda10d7e6b028e7aa714069798d18ca7bad1";
+
+/// Regtest chain anchor (ADR 004, rule 2), RPC display hex: the regtest
+/// genesis block (lotusd `src/chainparams.cpp`, `chainAnchorHeight = 0` +
+/// genesis assert) — identical to `getblockhash 0` on any regtest node.
+pub const CHAIN_ANCHOR_HEX_REGTEST: &str =
+    "106050de32db2a668422cc34aa0f96d739d4189b8e5d6e763deeca527bba9c9f";
+
+/// Default chain anchor hex for the pool's configured network. Mirrors
+/// lotusd's chainparams: mainnet anchors at block 1,428,771, testnet and
+/// regtest anchor at their genesis blocks. A node on a chain forked from
+/// these constants (or running an unusual `-chainanchorheight` override)
+/// needs `pool.signing.chain_anchor` set to match — a payout signature
+/// committing to the wrong anchor is rejected by every activated node.
+pub fn default_chain_anchor_hex(network: &str) -> &'static str {
+    match network {
+        "testnet" => CHAIN_ANCHOR_HEX_TESTNET,
+        "regtest" => CHAIN_ANCHOR_HEX_REGTEST,
+        _ => CHAIN_ANCHOR_HEX_MAINNET,
+    }
+}

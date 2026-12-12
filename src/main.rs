@@ -367,6 +367,58 @@ async fn main() -> Result<()> {
             "replay-protection activation time resolved"
         );
 
+        // Split-marker activation (the SECOND payout gate): config/env
+        // override wins; otherwise the default for the pool's network
+        // (mirrors lotusd chainparams). At/after this instant (node MTP) the
+        // signer attaches the split marker and commits the chain anchor;
+        // before it, payouts are signed marker-less and unanchored.
+        let split_marker_activation_time =
+            stratum_server_nng::payout::signer::resolve_split_marker_activation_time(
+                &config.network,
+                config.pool.signing.split_marker_activation_time,
+            );
+        main_info!(
+            split_marker_activation_time = split_marker_activation_time,
+            "split-marker activation time resolved"
+        );
+
+        // Chain anchor (ADR 004, rule 2): config override wins; otherwise
+        // the default for the pool's network (mainnet anchors at block
+        // 1,428,771; testnet and regtest at their genesis blocks — mirrors
+        // lotusd chainparams). Every payout signature signed while the
+        // split-marker rules are active commits to it.
+        let chain_anchor = stratum_server_nng::payout::signer::resolve_chain_anchor(
+            &config.network,
+            config.pool.signing.chain_anchor.as_deref(),
+        )
+        .map_err(|e| {
+            anyhow::anyhow!("invalid pool.signing.chain_anchor: {}", e)
+        })?;
+        main_info!(
+            chain_anchor_hex = %hex::encode(chain_anchor),
+            "chain anchor resolved (rule 2 anchor)"
+        );
+
+        // Pool fee REQUIRED (fail fast before any payout can be built): the
+        // payout builder refuses to construct a transaction without a
+        // pool-fee output, so a pool with payouts enabled must be able to
+        // produce one — a positive fee rate AND a fee address. Without this,
+        // configured-zero-fee pools would only discover the refusal at the
+        // first maturation event.
+        anyhow::ensure!(
+            config.pool.fee.fee_bps > 0,
+            "[pool.fee] pool fee REQUIRED for payouts: fee_bps must be greater than 0 — \
+             the payout signer refuses to build a payout transaction without a pool-fee \
+             output. Set pool.fee.fee_bps > 0 and pool.fee.fee_address, or disable payouts \
+             with pool.pplns.payout_enabled = false."
+        );
+        anyhow::ensure!(
+            config.pool.fee.fee_address.is_some(),
+            "[pool.fee] pool fee address REQUIRED for payouts: the payout signer refuses to \
+             build a payout transaction without a pool-fee output. Set pool.fee.fee_address, \
+             or disable payouts with pool.pplns.payout_enabled = false."
+        );
+
         let signer: Arc<dyn Signer> = match config.pool.signing.mode.as_str() {
             "internal" => {
                 let key = config.pool.signing.private_key.as_deref().ok_or_else(|| {
@@ -400,6 +452,8 @@ async fn main() -> Result<()> {
             config.pool.pplns.min_payout_sat,
             config.pool.pplns.n_multiplier,
             replay_protection_activation_time,
+            split_marker_activation_time,
+            chain_anchor,
         );
         let mut payout_shutdown_signal = shutdown.signal();
         let payout_handle = tokio::spawn(async move {

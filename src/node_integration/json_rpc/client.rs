@@ -87,32 +87,53 @@ impl JsonRpcClient {
         self.call("getblockchaininfo", vec![]).await
     }
 
+    /// Read the node's `getblockchaininfo.mediantime` (median time past of
+    /// the last 11 blocks). This is the signal BOTH payout gates compare
+    /// against: the replay-protection fork id and the split-marker/chain
+    /// anchor activation.
+    ///
+    /// Fails closed with a clear error when the node omits `mediantime` or
+    /// returns a non-number — never guess a gate state.
+    pub async fn get_mediantime(&self) -> Result<i64> {
+        let info = self.get_blockchain_info().await?;
+        info.get("mediantime")
+            .and_then(|v| v.as_i64())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "getblockchaininfo: missing or non-numeric 'mediantime' — \
+                     cannot resolve payout gate state (replay protection / \
+                     split marker): {}",
+                    info
+                )
+            })
+    }
+
     /// Resolve the chain fork id the pool must commit to in payout
     /// signatures for the current chain state.
     ///
     /// Compares the node's `getblockchaininfo.mediantime` against the
     /// replay-protection `activation_time`: at or past it, signatures must
     /// commit to [`crate::constants::CHAIN_FORK_ID`]; before it, fork 0.
-    ///
-    /// Fails closed with a clear error when the node omits `mediantime` or
-    /// returns a non-number — never guess the fork value.
     pub async fn get_chain_fork_id(&self, activation_time: i64) -> Result<u32> {
-        let info = self.get_blockchain_info().await?;
-        let mediantime = info
-            .get("mediantime")
-            .and_then(|v| v.as_i64())
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "getblockchaininfo: missing or non-numeric 'mediantime' — \
-                     cannot resolve replay-protection chain fork id: {}",
-                    info
-                )
-            })?;
+        let mediantime = self.get_mediantime().await?;
         if mediantime >= activation_time {
             Ok(crate::constants::CHAIN_FORK_ID)
         } else {
             Ok(0)
         }
+    }
+
+    /// Resolve the second payout gate: whether the split-marker rules are
+    /// active for the current chain state.
+    ///
+    /// Compares the node's `getblockchaininfo.mediantime` against the
+    /// split-marker `activation_time`: at or past it, payout transactions
+    /// must END with the split marker and every signature preimage must
+    /// commit to the chain anchor; before it, marker-less + unanchored
+    /// payouts are valid.
+    pub async fn is_split_marker_active(&self, activation_time: i64) -> Result<bool> {
+        let mediantime = self.get_mediantime().await?;
+        Ok(mediantime >= activation_time)
     }
 
     /// Get the block hash at a given height via `getblockhash`.
@@ -428,6 +449,79 @@ mod tests {
             "error should mention 'mediantime', got: {}",
             msg
         );
+    }
+
+    // -- Split-marker gate (second payout gate) ---------------------------
+
+    #[tokio::test]
+    async fn test_is_split_marker_active_below_activation_is_false() {
+        let url = spawn_mock_server(json!({
+            "result": { "mediantime": 1_796_849_399 },
+            "error": null,
+            "id": 1
+        }))
+        .await;
+
+        let client = JsonRpcClient::new(&url, "lotus", "lotus");
+        let active = client.is_split_marker_active(1_796_849_400).await.unwrap();
+
+        assert!(
+            !active,
+            "below the split-marker activation the rules must be reported inactive"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_is_split_marker_active_at_activation_is_true() {
+        let url = spawn_mock_server(json!({
+            "result": { "mediantime": 1_796_849_400 },
+            "error": null,
+            "id": 1
+        }))
+        .await;
+
+        let client = JsonRpcClient::new(&url, "lotus", "lotus");
+        let active = client.is_split_marker_active(1_796_849_400).await.unwrap();
+
+        assert!(
+            active,
+            "at the split-marker activation boundary the rules must be active"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_is_split_marker_active_missing_mediantime_errors() {
+        let url = spawn_mock_server(json!({
+            "result": { "chain": "mainnet" },
+            "error": null,
+            "id": 1
+        }))
+        .await;
+
+        let client = JsonRpcClient::new(&url, "lotus", "lotus");
+        let err = client.is_split_marker_active(0).await.unwrap_err();
+
+        let msg = err.to_string();
+        assert!(
+            msg.contains("mediantime"),
+            "error should mention 'mediantime', got: {}",
+            msg
+        );
+    }
+
+    #[tokio::test]
+    async fn test_get_mediantime_returns_value() {
+        let url = spawn_mock_server(json!({
+            "result": { "chain": "mainnet", "mediantime": 1_797_000_000 },
+            "error": null,
+            "id": 1
+        }))
+        .await;
+
+        let client = JsonRpcClient::new(&url, "lotus", "lotus");
+        let mediantime = client.get_mediantime().await.unwrap();
+
+        assert_eq!(mediantime, 1_797_000_000);
     }
 
     #[tokio::test]

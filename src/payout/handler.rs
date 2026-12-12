@@ -40,6 +40,17 @@ pub struct PayoutHandler {
     /// `process_pending_payouts`, which resolves the per-batch chain fork id
     /// from the node's mediantime against this boundary.
     replay_protection_activation_time: i64,
+    /// Unix-seconds split-marker activation time — the SECOND payout gate.
+    /// Passed to `process_pending_payouts`, which resolves the per-batch
+    /// `split_marker_active` flag from the node's mediantime against this
+    /// boundary: marker + chain anchor at/after it, marker-less +
+    /// unanchored before it.
+    split_marker_activation_time: i64,
+    /// Chain anchor (ADR 004, rule 2): the validating chain's anchor block
+    /// hash in internal byte order, resolved once from configuration. Passed
+    /// to `process_pending_payouts` and committed to by every payout
+    /// signature.
+    chain_anchor: [u8; 32],
     /// Guards process_pending_payouts against concurrent execution.
     /// Prevents race conditions when multiple events (e.g., BlockConnected
     /// queued after BlockMatured) could trigger overlapping submissions.
@@ -58,6 +69,8 @@ impl PayoutHandler {
         min_payout_sat: i64,
         n_multiplier: f64,
         replay_protection_activation_time: i64,
+        split_marker_activation_time: i64,
+        chain_anchor: [u8; 32],
     ) -> Self {
         Self {
             rx,
@@ -69,6 +82,8 @@ impl PayoutHandler {
             min_payout_sat,
             n_multiplier,
             replay_protection_activation_time,
+            split_marker_activation_time,
+            chain_anchor,
             pending_payouts_lock: tokio::sync::Mutex::new(()),
         }
     }
@@ -195,6 +210,8 @@ impl PayoutHandler {
                 self.min_payout_sat,
                 self.n_multiplier,
                 self.replay_protection_activation_time,
+                self.split_marker_activation_time,
+                self.chain_anchor,
             )
             .await
         {

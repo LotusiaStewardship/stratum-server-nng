@@ -742,6 +742,18 @@ impl AccountingService {
     /// is resolved from the node's `getblockchaininfo.mediantime` immediately
     /// before signing; on resolution failure the batch is skipped (fail
     /// closed) and retried on the next event.
+    ///
+    /// `split_marker_activation_time` is the SECOND gate, resolved
+    /// independently: for each batch `split_marker_active` is resolved from
+    /// the same `mediantime` signal against this boundary. At or past it the
+    /// signer attaches the split marker and commits every signature preimage
+    /// to `chain_anchor`; before it the payout is signed marker-less and
+    /// unanchored (both valid pre-gate). Resolution failure skips the batch
+    /// (fail closed) the same way.
+    ///
+    /// `chain_anchor` is the ADR 004 rule 2 anchor block hash (internal byte
+    /// order) resolved once from configuration — committed to by every
+    /// payout signature signed while the split-marker rules are active.
     #[allow(clippy::too_many_arguments)]
     pub async fn process_pending_payouts(
         &self,
@@ -753,6 +765,8 @@ impl AccountingService {
         min_payout_sat: i64,
         n_multiplier: f64,
         replay_protection_activation_time: i64,
+        split_marker_activation_time: i64,
+        chain_anchor: [u8; 32],
     ) -> Result<()> {
         use crate::constants::REPLAY_PROTECTION_SAFETY_MARGIN;
         use crate::payout::plan::PayoutOutput;
@@ -956,6 +970,25 @@ impl AccountingService {
                 }
             }
 
+            // Resolve the SECOND gate the same way the fork id is resolved:
+            // from the node's mediantime against the split-marker activation
+            // time, immediately before constructing SignedBatchData. Fail
+            // closed: an unreachable or misreporting node skips the batch.
+            let split_marker_active = match rpc_client
+                .is_split_marker_active(split_marker_activation_time)
+                .await
+            {
+                Ok(active) => active,
+                Err(e) => {
+                    accounting_warn!(
+                        batch_id = batch.id,
+                        error = %e,
+                        "failed to resolve split-marker gate state — skipping batch (will retry)",
+                    );
+                    continue;
+                }
+            };
+
             let signed_data = SignedBatchData {
                 plan,
                 coinbase_txid: coinbase_txid.clone(),
@@ -963,6 +996,8 @@ impl AccountingService {
                 coinbase_amount,
                 coinbase_script_pubkey_hex: coinbase_script,
                 chain_fork_id,
+                chain_anchor,
+                split_marker_active,
             };
 
             match signer.sign_and_submit(&signed_data).await {
@@ -2992,7 +3027,7 @@ mod tests {
                 captured: captured.clone(),
             };
 
-            svc.process_pending_payouts(&signer, &rpc, 100, None, 546, 2.0, 1_797_886_200)
+            svc.process_pending_payouts(&signer, &rpc, 100, None, 546, 2.0, 1_797_886_200, 1_797_886_200, [0xAA; 32])
                 .await
                 .unwrap();
 
@@ -3005,6 +3040,15 @@ mod tests {
                 captured.chain_fork_id,
                 crate::constants::CHAIN_FORK_ID,
                 "SignedBatchData.chain_fork_id must carry the resolved chain fork id"
+            );
+            assert_eq!(
+                captured.chain_anchor,
+                [0xAA; 32],
+                "SignedBatchData.chain_anchor must carry the configured chain anchor (rule 2)"
+            );
+            assert!(
+                captured.split_marker_active,
+                "mediantime at the split-marker instant must resolve split_marker_active=true"
             );
             assert_eq!(
                 captured.coinbase_txid,
@@ -3045,7 +3089,7 @@ mod tests {
                 captured: captured.clone(),
             };
 
-            svc.process_pending_payouts(&signer, &rpc, 100, None, 546, 2.0, 1_797_886_200)
+            svc.process_pending_payouts(&signer, &rpc, 100, None, 546, 2.0, 1_797_886_200, 1_797_886_200, [0xAA; 32])
                 .await
                 .unwrap();
 
@@ -3083,7 +3127,7 @@ mod tests {
                 captured: captured.clone(),
             };
 
-            svc.process_pending_payouts(&signer, &rpc, 100, None, 546, 2.0, activation)
+            svc.process_pending_payouts(&signer, &rpc, 100, None, 546, 2.0, activation, activation, [0xAA; 32])
                 .await
                 .unwrap();
 
@@ -3121,7 +3165,7 @@ mod tests {
                 captured: captured.clone(),
             };
 
-            svc.process_pending_payouts(&signer, &rpc, 100, None, 546, 2.0, activation)
+            svc.process_pending_payouts(&signer, &rpc, 100, None, 546, 2.0, activation, activation, [0xAA; 32])
                 .await
                 .unwrap();
 
@@ -3134,6 +3178,109 @@ mod tests {
                 captured.chain_fork_id, 0,
                 "pre-activation chain state signs at fork 0"
             );
+            assert!(
+                !captured.split_marker_active,
+                "mediantime below the split-marker instant must resolve split_marker_active=false"
+            );
+        }
+
+        /// The two gates resolve INDEPENDENTLY: a chain past the
+        /// replay-protection activation (fork id committed) but before the
+        /// split-marker activation signs fork id with split_marker_active
+        /// false — the marker-less + unanchored pre-gate payout shape.
+        #[tokio::test]
+        async fn test_process_pending_payouts_two_gates_resolve_independently() {
+            let f = NamedTempFile::new().unwrap();
+            let conn = Connection::open(f.path()).unwrap();
+            init_schema(&conn).unwrap();
+            let svc = seed_pending_batch(conn);
+
+            // Replay protection active (mediantime >= fork activation), but
+            // the split-marker instant is still in the future.
+            let fork_activation = now_unix() - 7_200;
+            let split_activation = now_unix() + 86_400;
+            let url = spawn_dispatch_rpc(json!({
+                "getrawtransaction": { "result": coinbase_raw_tx_response(), "error": null, "id": 1 },
+                "getblockchaininfo": {
+                    "result": { "chain": "mainnet", "mediantime": fork_activation },
+                    "error": null,
+                    "id": 1
+                }
+            }))
+            .await;
+            let rpc = crate::node_integration::JsonRpcClient::new(&url, "u", "p");
+
+            let captured = Arc::new(std::sync::Mutex::new(None));
+            let signer = CapturingSigner {
+                captured: captured.clone(),
+            };
+
+            svc.process_pending_payouts(
+                &signer,
+                &rpc,
+                100,
+                None,
+                546,
+                2.0,
+                fork_activation,
+                split_activation,
+                [0xAA; 32],
+            )
+            .await
+            .unwrap();
+
+            let captured = captured
+                .lock()
+                .unwrap()
+                .take()
+                .expect("signer should have been called");
+            assert_eq!(
+                captured.chain_fork_id,
+                crate::constants::CHAIN_FORK_ID,
+                "fork-id gate active: signatures commit to the chain fork id"
+            );
+            assert!(
+                !captured.split_marker_active,
+                "split-marker gate inactive: the payout must be signed marker-less and unanchored"
+            );
+        }
+
+        /// Fail closed on the split-marker gate: when the node's mediantime
+        /// cannot be read, the batch is skipped (stays pending) — never sign
+        /// on a guessed gate state.
+        #[tokio::test]
+        async fn test_process_pending_payouts_fails_closed_on_marker_resolution_error() {
+            let f = NamedTempFile::new().unwrap();
+            let conn = Connection::open(f.path()).unwrap();
+            init_schema(&conn).unwrap();
+            let svc = seed_pending_batch(conn);
+
+            let url = spawn_dispatch_rpc(json!({
+                "getrawtransaction": { "result": coinbase_raw_tx_response(), "error": null, "id": 1 },
+                "getblockchaininfo": {
+                    "result": null,
+                    "error": { "code": -5, "message": "chain state unavailable" },
+                    "id": 1
+                }
+            }))
+            .await;
+            let rpc = crate::node_integration::JsonRpcClient::new(&url, "u", "p");
+
+            let captured = Arc::new(std::sync::Mutex::new(None));
+            let signer = CapturingSigner {
+                captured: captured.clone(),
+            };
+
+            svc.process_pending_payouts(&signer, &rpc, 100, None, 546, 2.0, 1_797_886_200, 1_796_849_400, [0xAA; 32])
+                .await
+                .unwrap();
+
+            assert!(
+                captured.lock().unwrap().is_none(),
+                "fail closed: signer must NOT be called when the split-marker gate state cannot be resolved"
+            );
+            let batch = svc.payout_repo.get_batch_by_id(1).unwrap().unwrap();
+            assert_eq!(batch.status, "pending", "batch stays pending for retry");
         }
     }
 }
