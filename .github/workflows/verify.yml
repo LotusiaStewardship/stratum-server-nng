@@ -1,0 +1,54 @@
+# CI gate for stratum-server-nng. Shell-only by design: no external actions.
+#
+# Scope note: CI runs the reproducible subset of the test suite. The two
+# regtest payout-signing acceptance tests in tests/regtest_payout_signing.rs
+# are #[ignore]d in the crate because they need an external ADR 004 lotusd
+# node binary provided via LOTUSD_BIN (split marker + chain anchor rules).
+# No such binary is fetchable on CI, so the default `cargo test` subset is
+# the gate and the node-backed acceptance run stays local:
+#
+#   RUSTUP_TOOLCHAIN=1.99.0 CC=gcc-13 LOTUSD_BIN=<lotusd checkout>/build-gcc14/src/lotusd \
+#     cargo test -j 1 --test regtest_payout_signing -- --ignored --nocapture
+name: verify
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git init -q .
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          git -c http.https://github.com/.extraheader="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)" fetch --depth 1 origin "${GITHUB_REF}"
+          git checkout --detach FETCH_HEAD
+      - name: Check out bitcoinsuite sibling
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Cargo.toml declares the bitcoinsuite crates as path dependencies
+          # into a sibling checkout beside this repository root (one-tree rule).
+          git init -q ../bitcoinsuite
+          git -C ../bitcoinsuite remote add origin "https://github.com/LotusiaStewardship/bitcoinsuite.git"
+          git -C ../bitcoinsuite -c http.https://github.com/.extraheader="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)" fetch --depth 1 origin master
+          git -C ../bitcoinsuite checkout --detach FETCH_HEAD
+      - name: Install Rust 1.99.0
+        run: rustup toolchain install 1.99.0 --profile minimal
+      - name: Ensure gcc-13
+        run: |
+          if ! command -v gcc-13 >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y gcc-13
+          fi
+          gcc-13 --version
+      - name: Test
+        run: RUSTUP_TOOLCHAIN=1.99.0 CC=gcc-13 CARGO_BUILD_JOBS=2 cargo test

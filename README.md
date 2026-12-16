@@ -80,7 +80,7 @@ See [`docs/CONTEXT_MAP.md`](docs/CONTEXT_MAP.md) for the full context map with d
 
 - **Rust** 1.81 or later (edition 2021)
 - A **lotusd** node running with NNG endpoints enabled (see lotusd documentation)
-- The `bitcoinsuite` crate family in a sibling directory (repo-relative path `../bitcoinsuite/`)
+- The `bitcoinsuite` crate family in the sibling bitcoinsuite workspace (see the path dependencies in Cargo.toml)
 
 ### Build
 
